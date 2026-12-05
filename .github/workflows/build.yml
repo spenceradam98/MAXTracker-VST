@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Build (universal: Intel + Apple Silicon, macOS 11.0+)
+      - name: "Build (universal: Intel + Apple Silicon, macOS 11.0+)"
         run: |
           brew install ninja || true
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAX_UNIVERSAL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
