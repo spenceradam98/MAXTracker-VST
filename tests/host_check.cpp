@@ -1,0 +1,304 @@
+// Loads the built MAX Tracker VST3 the way a DAW does and checks it:
+//   MIDI OUT mode prints the patterns as MIDI on each track's channel, on the host's beat grid, at the host's tempo;
+//   SYNTHS mode makes sound and no notes; host loops and stops release every note; MIDI thru; live play;
+//   the state (the whole song) survives save / restore; the editor opens (screenshot).
+//   max_host_check <MAX Tracker.vst3> <app_project.json> [screenshot.png]
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_utils/juce_audio_utils.h>
+
+#include <cstdio>
+#include <map>
+
+static int failures = 0, checks = 0;
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        ++checks;                                                              \
+        if (!(cond)) {                                                         \
+            ++failures;                                                        \
+            std::printf("FAIL line %d: %s  ", __LINE__, #cond);                \
+            std::printf(__VA_ARGS__);                                          \
+            std::printf("\n");                                                 \
+        }                                                                      \
+    } while (0)
+
+struct TestHead : juce::AudioPlayHead {
+    bool playing = true;
+    double bpm = 120, ppq = 0;
+    juce::Optional<PositionInfo> getPosition() const override {
+        PositionInfo p;
+        p.setIsPlaying(playing);
+        p.setBpm(bpm);
+        p.setPpqPosition(ppq);
+        p.setTimeSignature(juce::AudioPlayHead::TimeSignature{4, 4});
+        return p;
+    }
+};
+
+struct Out {
+    struct Ev { long long t; juce::MidiMessage m; };
+    std::vector<Ev> midi;
+    double peak = 0, sumSq = 0;
+    long long frames = 0;
+};
+
+static juce::AudioProcessorParameter* param(juce::AudioPluginInstance& p, const juce::String& name) {
+    for (auto* x : p.getParameters())
+        if (x->getName(64).equalsIgnoreCase(name)) return x;
+    return nullptr;
+}
+
+// Runs `seconds` of blocks, advancing the head while it plays. `input` = MIDI fed in at absolute sample times.
+static Out run(juce::AudioPluginInstance& p, TestHead& head, double seconds, double sr, int block, long long startAt = 0,
+               std::vector<std::pair<long long, juce::MidiMessage>> input = {}) {
+    Out o;
+    juce::AudioBuffer<float> buf(p.getTotalNumOutputChannels(), block);
+    juce::MidiBuffer mb;
+    const long long total = (long long)(seconds * sr);
+    for (long long t = 0; t < total; t += block) {
+        buf.clear();
+        mb.clear();
+        for (auto& [at, m] : input)
+            if (at >= t && at < t + block) mb.addEvent(m, int(at - t));
+        p.processBlock(buf, mb);
+        for (const auto meta : mb) o.midi.push_back({startAt + t + meta.samplePosition, meta.getMessage()});
+        for (int c = 0; c < juce::jmin(2, buf.getNumChannels()); ++c)
+            for (int k = 0; k < block; ++k) {
+                const double v = buf.getSample(c, k);
+                o.peak = std::max(o.peak, std::abs(v));
+                o.sumSq += v * v;
+            }
+        o.frames += block;
+        if (head.playing) head.ppq += head.bpm / 60.0 * block / sr;
+    }
+    return o;
+}
+
+static juce::MemoryBlock stateFor(const juce::String& json, int mode) {
+    juce::MemoryOutputStream packed;
+    {
+        juce::GZIPCompressorOutputStream gz(packed, 6);
+        gz.write(json.toRawUTF8(), json.getNumBytesAsUTF8());
+    }
+    juce::XmlElement x("MAXTRACKER");
+    x.setAttribute("version", 1);
+    x.setAttribute("mode", mode);
+    x.setAttribute("followHost", 1);
+    x.setAttribute("songMode", 1);
+    x.setAttribute("pattern", 1);
+    x.setAttribute("master", 0.0);
+    x.setAttribute("midiThru", 1);
+    x.createNewChildElement("SONG")->addTextElement(packed.getMemoryBlock().toBase64Encoding());
+    juce::MemoryBlock raw;
+    juce::AudioProcessor::copyXmlToBinary(x, raw);
+    // a hosted VST3's state is the component's state wrapped by JUCE's VST3 host
+    juce::XmlElement w("VST3PluginState");
+    w.createNewChildElement("IComponent")->addTextElement(raw.toBase64Encoding());
+    juce::MemoryBlock mb;
+    juce::AudioProcessor::copyXmlToBinary(w, mb);
+    return mb;
+}
+
+// the plugin's own state inside a hosted VST3's state
+static std::unique_ptr<juce::XmlElement> pluginState(const juce::MemoryBlock& hosted) {
+    auto w = juce::AudioProcessor::getXmlFromBinary(hosted.getData(), int(hosted.getSize()));
+    if (!w || !w->getChildByName("IComponent")) return nullptr;
+    juce::MemoryBlock raw;
+    raw.fromBase64Encoding(w->getChildByName("IComponent")->getAllSubText());
+    return juce::AudioProcessor::getXmlFromBinary(raw.getData(), int(raw.getSize()));
+}
+
+int main(int argc, char** argv) {
+    juce::ScopedJuceInitialiser_GUI gui;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 3) {
+        std::printf("usage: max_host_check <plugin.vst3> <app_project.json> [shot.png]\n");
+        return 2;
+    }
+    const juce::File pluginFile(juce::File::getCurrentWorkingDirectory().getChildFile(argv[1]));
+    const juce::String projectJson = juce::File::getCurrentWorkingDirectory().getChildFile(argv[2]).loadFileAsString();
+
+    juce::AudioPluginFormatManager fm;
+    fm.addFormat(new juce::VST3PluginFormat());
+    juce::OwnedArray<juce::PluginDescription> types;
+    for (auto* f : fm.getFormats()) f->findAllTypesForFile(types, pluginFile.getFullPathName());
+    if (types.isEmpty()) {
+        std::printf("FAIL: no plugin found in %s\n", pluginFile.getFullPathName().toRawUTF8());
+        return 1;
+    }
+    const auto desc = *types[0];
+    std::printf("Loaded %s (%s) by %s, instrument=%d\n", desc.name.toRawUTF8(), desc.pluginFormatName.toRawUTF8(),
+                desc.manufacturerName.toRawUTF8(), int(desc.isInstrument));
+    const double sr = 48000;
+    const int block = 480;
+    juce::String err;
+    auto plug = fm.createPluginInstance(desc, sr, block, err);
+    CHECK(plug != nullptr, "%s", err.toRawUTF8());
+    if (!plug) return 1;
+    CHECK(plug->producesMidi() && plug->acceptsMidi(), "MIDI in %d out %d", int(plug->acceptsMidi()), int(plug->producesMidi()));
+    TestHead head;
+    plug->setPlayHead(&head);
+    plug->enableAllBuses();
+    plug->setRateAndBufferSizeDetails(sr, block);
+    plug->prepareToPlay(sr, block);
+
+    // the app's project: 126 BPM in the file, song mode, order 0 1 1; track 2 on MIDI channel 5
+    const auto st0 = stateFor(projectJson, 1);
+    plug->setStateInformation(st0.getData(), int(st0.getSize()));
+    auto* mode = param(*plug, "MODE");
+    CHECK(mode != nullptr, "no MODE parameter");
+    CHECK(param(*plug, "PATTERN") && param(*plug, "SONG MODE") && param(*plug, "FOLLOW HOST"), "parameters");
+    if (mode) CHECK(juce::roundToInt(mode->getValue() * 2) == 1, "mode after state = %f", mode->getValue());
+
+    // ---- MIDI OUT at 120 BPM (the host's tempo wins over the file's 126) ----
+    head.playing = true; head.ppq = 0; head.bpm = 120;
+    auto o = run(*plug, head, 4.2, sr, block);  // the song is 16 + 32 + 32 steps
+    std::map<int, int> onsByCh;
+    std::vector<Out::Ev> ons;
+    for (auto& e : o.midi)
+        if (e.m.isNoteOn()) { ons.push_back(e); onsByCh[e.m.getChannel()]++; }
+    std::printf("MIDI OUT: %zu note-ons, %zu events, peak audio %.6f\n", ons.size(), o.midi.size(), o.peak);
+    CHECK(!ons.empty(), "no notes");
+    CHECK(o.peak < 1e-6, "audio in MIDI OUT mode: %f", o.peak);
+    // pattern 1 step 0: track 1 plays a C minor chord (C-4 + 3 + 7) on channel 1; track 2's C-2 (RT: 2 hits) on ch 5
+    int chordAt0 = 0, ch5At0 = 0;
+    for (auto& e : ons) {
+        if (e.t == 0 && e.m.getChannel() == 1 && (e.m.getNoteNumber() == 60 || e.m.getNoteNumber() == 63 || e.m.getNoteNumber() == 67)) ++chordAt0;
+        if (e.m.getChannel() == 5 && e.m.getNoteNumber() == 36 && (e.t == 0 || e.t == 3000)) ++ch5At0;
+    }
+    CHECK(chordAt0 == 3, "chord notes at 0: %d", chordAt0);
+    CHECK(ch5At0 == 2, "track 2 retrigger on channel 5: %d", ch5At0);
+    // every note lands on the 16th grid (6000 samples) or a known offset (RT half step, SD 64 → +0.4535 step)
+    const auto sd64 = [](double stepLen) { return (long long)std::floor(64.0 / 127.0 * 0.9 * stepLen + 1e-6); };
+    int offGrid = 0;
+    for (auto& e : ons) {
+        const long long m = e.t % 3000;
+        if (m != 0 && (e.t % 6000) != sd64(6000)) { ++offGrid; std::printf("  off grid: t=%lld ch=%d n=%d\n", e.t, e.m.getChannel(), e.m.getNoteNumber()); }
+    }
+    CHECK(offGrid == 0, "%d notes off the grid", offGrid);
+    // pattern 2 (song position 16 steps = 96000) track 4 drum lanes: BD 36 vel 120 + CH 42 vel 80, channel 4
+    int drums = 0;
+    for (auto& e : ons)
+        if (e.t == 96000 && e.m.getChannel() == 4 && ((e.m.getNoteNumber() == 36 && e.m.getVelocity() == 120) || (e.m.getNoteNumber() == 42 && e.m.getVelocity() == 80))) ++drums;
+    CHECK(drums == 2, "drum lane notes at bar 2: %d", drums);
+
+    // ---- stop: every note released ----
+    head.playing = false;
+    auto stop = run(*plug, head, 0.1, sr, block, o.frames);
+    std::map<std::pair<int, int>, int> held;
+    for (auto* v : {&o, &stop})
+        for (auto& e : v->midi) {
+            if (e.m.isNoteOn()) held[{e.m.getChannel(), e.m.getNoteNumber()}]++;
+            else if (e.m.isNoteOff()) held[{e.m.getChannel(), e.m.getNoteNumber()}]--;
+        }
+    int hanging = 0;
+    for (auto& [k, v] : held) if (v > 0) hanging += v;
+    CHECK(hanging == 0, "%d notes left hanging after stop", hanging);
+
+    // ---- tempo: 90 BPM → a step is 8000 samples; host loop back to the start releases notes ----
+    head.playing = true; head.ppq = 0; head.bpm = 90;
+    auto slow = run(*plug, head, 1.2, sr, block);
+    std::vector<long long> t1;
+    for (auto& e : slow.midi)
+        if (e.m.isNoteOn() && e.m.getChannel() == 1) t1.push_back(e.t);
+    CHECK(!t1.empty() && t1.front() == 0, "first note at 0");
+    bool sawStep = false;
+    for (auto& e : slow.midi)
+        if (e.m.isNoteOn() && e.m.getChannel() == 3 && e.t == 2 * 8000) sawStep = true;  // track 3: G-5 on step 2 (PR 0 → never!)
+    CHECK(!sawStep, "a PR 0 step played");
+    bool sawCh5 = false;
+    for (auto& e : slow.midi)
+        if (e.m.isNoteOn() && e.m.getChannel() == 5 && e.t == 4 * 8000 + sd64(8000)) sawCh5 = true;  // step 4, SD 64
+    CHECK(sawCh5, "SD-shifted note at 90 BPM");
+    head.ppq = 0;  // loop
+    auto loop = run(*plug, head, 0.05, sr, block);
+    int offsAtLoop = 0;
+    for (auto& e : loop.midi) if (e.m.isNoteOff() && e.t == 0) ++offsAtLoop;
+    std::printf("loop: %d note-offs at the jump\n", offsAtLoop);
+    head.playing = false;
+    run(*plug, head, 0.05, sr, block);
+
+    // ---- MIDI thru ----
+    {
+        head.playing = false;
+        auto th = run(*plug, head, 0.05, sr, block, 0, {{100, juce::MidiMessage::noteOn(7, 64, juce::uint8(90))}, {900, juce::MidiMessage::noteOff(7, 64)}});
+        int thru = 0;
+        for (auto& e : th.midi) if ((e.m.isNoteOn() || e.m.isNoteOff()) && e.m.getChannel() == 7 && e.m.getNoteNumber() == 64) ++thru;
+        CHECK(thru == 2, "MIDI thru passed %d of 2", thru);
+    }
+
+    // ---- SYNTHS: sound, no notes out ----
+    if (mode) mode->setValueNotifyingHost(0.f);
+    run(*plug, head, 0.02, sr, block);  // the mode change releases what sounds
+    head.playing = true; head.ppq = 0; head.bpm = 120;
+    auto syn = run(*plug, head, 2.0, sr, block);
+    int synthNotes = 0;
+    for (auto& e : syn.midi) if (e.m.isNoteOn()) ++synthNotes;
+    const double rms = std::sqrt(syn.sumSq / double(std::max<long long>(1, syn.frames * 2)));
+    std::printf("SYNTHS: peak %.3f, rms %.4f (%.1f dBFS), note-ons out %d\n", syn.peak, rms, juce::Decibels::gainToDecibels(rms), synthNotes);
+    CHECK(syn.peak > 0.01 && std::isfinite(syn.peak), "no sound in SYNTHS mode (peak %f)", syn.peak);
+    CHECK(synthNotes == 0, "SYNTHS mode sent %d notes", synthNotes);
+    head.playing = false;
+    run(*plug, head, 0.5, sr, block);
+
+    // ---- live play: a note on the MIDI input plays the selected track's sound ----
+    {
+        auto live = run(*plug, head, 0.5, sr, block, 0, {{0, juce::MidiMessage::noteOn(1, 60, juce::uint8(110))}, {12000, juce::MidiMessage::noteOff(1, 60)}});
+        std::printf("live play: peak %.3f\n", live.peak);
+        CHECK(live.peak > 0.005, "live MIDI note made no sound (peak %f)", live.peak);
+    }
+
+    // ---- BOTH ----
+    if (mode) mode->setValueNotifyingHost(1.f);
+    head.playing = true; head.ppq = 0;
+    auto both = run(*plug, head, 1.0, sr, block);
+    int bothNotes = 0;
+    for (auto& e : both.midi) if (e.m.isNoteOn()) ++bothNotes;
+    CHECK(bothNotes > 0 && both.peak > 0.01, "SYNTHS + MIDI: %d notes, peak %f", bothNotes, both.peak);
+    head.playing = false;
+    run(*plug, head, 0.1, sr, block);
+
+    // ---- state round trip ----
+    {
+        juce::MemoryBlock st;
+        plug->getStateInformation(st);
+        auto plug2 = fm.createPluginInstance(desc, sr, block, err);
+        plug2->setStateInformation(st.getData(), int(st.getSize()));
+        juce::MemoryBlock st2;
+        plug2->getStateInformation(st2);
+        auto x1 = pluginState(st);
+        auto x2 = pluginState(st2);
+        CHECK(x1 && x2 && x1->getChildByName("SONG") && x2->getChildByName("SONG"), "plugin state not found");
+        auto unpack = [](juce::XmlElement* x) {
+            if (!x || !x->getChildByName("SONG")) return juce::String();
+            juce::MemoryBlock packed;
+            packed.fromBase64Encoding(x->getChildByName("SONG")->getAllSubText().trim());
+            juce::MemoryInputStream mis(packed, false);
+            juce::GZIPDecompressorInputStream gz(mis);
+            return gz.readEntireStreamAsString();
+        };
+        CHECK(x1 && x2 && unpack(x1.get()) == unpack(x2.get()), "song changed through save / restore");
+        CHECK(x1 && x2 && x1->getIntAttribute("mode") == x2->getIntAttribute("mode"), "mode changed through save / restore");
+        std::printf("state: %zu bytes\n", size_t(st.getSize()));
+    }
+
+    // ---- editor ----
+    if (argc > 3) {
+        std::unique_ptr<juce::AudioProcessorEditor> ed(plug->createEditorIfNeeded());
+        CHECK(ed != nullptr, "no editor");
+        if (ed) {
+            ed->setVisible(true);
+            for (int i = 0; i < 20; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+            auto img = ed->createComponentSnapshot(ed->getLocalBounds());
+            juce::File out(juce::File::getCurrentWorkingDirectory().getChildFile(argv[3]));
+            out.deleteFile();
+            juce::FileOutputStream fos(out);
+            juce::PNGImageFormat png;
+            CHECK(png.writeImageToStream(img, fos), "screenshot");
+            std::printf("editor %dx%d → %s\n", ed->getWidth(), ed->getHeight(), out.getFullPathName().toRawUTF8());
+            plug->editorBeingDeleted(ed.get());
+        }
+    }
+    plug->releaseResources();
+    std::printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

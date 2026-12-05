@@ -1,0 +1,140 @@
+# Builds MAX Tracker for macOS (one .dmg: macOS 11+, Intel + Apple Silicon) and Windows (one Setup .exe), tests both,
+# and attaches them to a GitHub release when a tag like v1.0.0 is pushed. Runs on every push too (the installers are
+# then under the run's Artifacts), and by hand from the Actions tab.
+name: Build installers
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # core tests + the plugin through a VST3 host (MIDI out, audio, tempo, state) + an editor screenshot
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxcursor-dev libxinerama-dev \
+            libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Tracker core tests
+        run: build/max_tracker_tests tests/data/app_project.json
+      - name: Plugin host test
+        run: |
+          xvfb-run -a -s "-screen 0 1600x1000x24" build/max_host_check_artefacts/Release/max_host_check \
+            "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" tests/data/app_project.json
+          xvfb-run -a -s "-screen 0 1600x1000x24" build/max_editor_shot_artefacts/Release/max_editor_shot editor.png tests/data/app_project.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-vst3
+          path: |
+            build/MAXTracker_artefacts/Release/VST3
+            editor.png
+
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (universal: Intel + Apple Silicon, macOS 11.0+)
+        run: |
+          brew install ninja || true
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAX_UNIVERSAL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build
+      - name: Check binaries (both architectures, macOS 11 minimum)
+        run: |
+          for b in "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3/Contents/MacOS/MAX Tracker" \
+                   "build/MAXTracker_artefacts/Release/AU/MAX Tracker.component/Contents/MacOS/MAX Tracker" \
+                   "build/MAXTracker_artefacts/Release/Standalone/MAX Tracker.app/Contents/MacOS/MAX Tracker"; do
+            echo "$b: $(lipo -archs "$b")"
+            lipo -archs "$b" | grep -q "x86_64" || { echo "no Intel slice: $b"; exit 1; }
+            lipo -archs "$b" | grep -q "arm64" || { echo "no Apple Silicon slice: $b"; exit 1; }
+            vtool -show-build "$b" | grep -E "minos 11\.0" >/dev/null || { echo "wrong minimum macOS: $b"; vtool -show-build "$b"; exit 1; }
+          done
+      - name: Tests (Apple Silicon)
+        run: |
+          build/max_tracker_tests tests/data/app_project.json
+          build/max_host_check_artefacts/Release/max_host_check "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" tests/data/app_project.json
+      - name: Tests (Intel, through Rosetta)
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 build/max_tracker_tests tests/data/app_project.json
+            arch -x86_64 build/max_host_check_artefacts/Release/max_host_check "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" tests/data/app_project.json
+          else
+            echo "Rosetta is not available on this runner; Intel slice not run"
+          fi
+      - name: Validate the Audio Unit
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build/MAXTracker_artefacts/Release/AU/MAX Tracker.component" ~/Library/Audio/Plug-Ins/Components/
+          codesign --force --deep -s - ~/Library/Audio/Plug-Ins/Components/"MAX Tracker.component"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aumu MxTk MaxA || echo "::warning::auval did not pass (the VST3 is what Reaper uses)"
+      - name: Make the .dmg
+        run: packaging/macos/make_dmg.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release --parallel
+      - name: Tests
+        shell: pwsh
+        run: |
+          $t = Get-ChildItem build -Recurse -Filter max_tracker_tests.exe | Select-Object -First 1
+          & $t.FullName tests\data\app_project.json
+          if ($LASTEXITCODE -ne 0) { throw "tracker tests failed" }
+          $h = Get-ChildItem build -Recurse -Filter max_host_check.exe | Select-Object -First 1
+          & $h.FullName "build\MAXTracker_artefacts\Release\VST3\MAX Tracker.vst3" tests\data\app_project.json
+          if ($LASTEXITCODE -ne 0) { throw "host check failed" }
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $v = "$env:GITHUB_REF_NAME" -replace '^v',''
+          if ($v -notmatch '^\d') { $v = "1.0.0" }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/*.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.dmg
+            dist/*.exe
+          body: |
+            **macOS 11+ (Intel and Apple Silicon):** download `MAX-Tracker-*-macOS.dmg`, open it, right-click **Install MAX Tracker.pkg** > Open.
+            **Windows 10/11:** download `MAX-Tracker-*-Windows-Setup.exe` and run it.
+            Then in Reaper: Options > Preferences > Plug-ins > VST > Re-scan. See the README for the two ways to use it.

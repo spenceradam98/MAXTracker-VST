@@ -1,0 +1,505 @@
+#include "PluginProcessor.h"
+
+#include <cmath>
+
+#include "PluginEditor.h"
+#include "presets.hpp"
+
+namespace {
+
+}  // namespace
+
+juce::AudioProcessor::BusesProperties MaxTrackerProcessor::makeBuses() {
+    auto b = BusesProperties().withOutput("Main", juce::AudioChannelSet::stereo(), true);
+    for (int t = 0; t < mt::kMaxTracks; ++t) b = b.withOutput("Track " + juce::String(t + 1), juce::AudioChannelSet::stereo(), false);
+    return b;
+}
+
+namespace {
+
+// Web Audio's StereoPannerNode (equal power), which the app's channel strips use.
+inline void panGains(float pan, float& ll, float& rl, float& lr, float& rr) {
+    // out L = in L * ll + in R * rl ; out R = in L * lr + in R * rr
+    pan = juce::jlimit(-1.f, 1.f, pan);
+    const float half = juce::MathConstants<float>::halfPi;
+    if (pan <= 0) {
+        const float x = pan + 1.f;
+        ll = 1.f; rl = std::cos(x * half); lr = 0.f; rr = std::sin(x * half);
+    } else {
+        const float x = pan;
+        ll = std::cos(x * half); rl = 0.f; lr = std::sin(x * half); rr = 1.f;
+    }
+}
+
+}  // namespace
+
+MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
+    maxdesk::synth::warmTables();
+    addParameter(modeParam_ = new juce::AudioParameterChoice(juce::ParameterID{"mode", 1}, "MODE",
+                                                             juce::StringArray{"SYNTHS", "MIDI OUT", "SYNTHS + MIDI"}, 0));
+    addParameter(followParam_ = new juce::AudioParameterBool(juce::ParameterID{"followHost", 1}, "FOLLOW HOST", true));
+    addParameter(songModeParam_ = new juce::AudioParameterBool(juce::ParameterID{"songMode", 1}, "SONG MODE", false));
+    addParameter(patternParam_ = new juce::AudioParameterInt(juce::ParameterID{"pattern", 1}, "PATTERN", 1, mt::kMaxPatterns, 1));
+    addParameter(masterParam_ = new juce::AudioParameterFloat(juce::ParameterID{"master", 1}, "MASTER",
+                                                              juce::NormalisableRange<float>(-48.f, 12.f, 0.1f), 0.f,
+                                                              juce::AudioParameterFloatAttributes().withLabel("dB")));
+    addParameter(thruParam_ = new juce::AudioParameterBool(juce::ParameterID{"midiThru", 1}, "MIDI THRU", true));
+
+    song_ = std::make_unique<mt::Song>(mt::Song::blank(8, 16));
+    rack_ = mt::Rack::build(*song_, sr_, block_, nullptr);
+    events_.reserve(4096);
+    previewOffs_.reserve(64);
+}
+
+MaxTrackerProcessor::~MaxTrackerProcessor() { cancelPendingUpdate(); }
+
+// ---- song access -------------------------------------------------------------------------------------------------
+void MaxTrackerProcessor::read(const std::function<void(const mt::Song&)>& fn) const {
+    const juce::SpinLock::ScopedLockType l(lock_);
+    fn(*song_);
+}
+
+void MaxTrackerProcessor::edit(const std::function<void(mt::Song&)>& fn, bool soundsChanged) {
+    bool rebuild = false;
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        fn(*song_);
+        if (soundsChanged) {
+            rebuild = rack_->needsRebuild(*song_);
+            if (!rebuild) rack_->updateSounds(*song_);
+        }
+    }
+    ++songVersion_;
+    if (rebuild) rebuildRack();
+}
+
+void MaxTrackerProcessor::replaceSong(mt::Song s) {
+    s.clampOrder();
+    const int pat = s.currentPattern;
+    const bool songMode = s.songMode;
+    auto fresh = std::make_unique<mt::Song>(std::move(s));
+    auto rack = mt::Rack::build(*fresh, sr_, block_, nullptr);
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        std::swap(song_, fresh);
+        std::swap(rack_, rack);
+    }
+    panic();
+    // the parameters follow the project
+    patternParam_->setValueNotifyingHost(patternParam_->convertTo0to1(float(pat + 1)));
+    songModeParam_->setValueNotifyingHost(songMode ? 1.f : 0.f);
+    ++songVersion_;
+}
+
+void MaxTrackerProcessor::rebuildRack() {
+    std::unique_ptr<mt::Song> copy;
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        copy = std::make_unique<mt::Song>(*song_);
+    }
+    auto fresh = mt::Rack::build(*copy, sr_, block_, rack_.get());
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        fresh->adopt(*rack_, *song_);
+        std::swap(rack_, fresh);
+    }
+    fresh.reset();  // the old rack goes here, off the audio thread
+    bool again = false;
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        again = rack_->needsRebuild(*song_);
+    }
+    if (again) triggerAsyncUpdate();
+}
+
+void MaxTrackerProcessor::handleAsyncUpdate() { rebuildRack(); }
+
+juce::String MaxTrackerProcessor::openProject(const juce::File& f, juce::StringArray& notes) {
+    if (!f.existsAsFile()) return "Can't find " + f.getFullPathName();
+    if (f.getSize() > 512LL * 1024 * 1024) return "That file is too big for a project";
+    try {
+        const auto text = f.loadFileAsString().toStdString();
+        std::vector<std::string> warn;
+        auto s = mt::songFromJson(nlohmann::ordered_json::parse(text), &warn);
+        for (auto& w : warn) notes.add(juce::String(juce::CharPointer_UTF8(w.c_str())));
+        replaceSong(std::move(s));
+        return {};
+    } catch (const std::exception& e) {
+        return "Couldn't open " + f.getFileName() + ": " + juce::String(e.what());
+    }
+}
+
+juce::String MaxTrackerProcessor::saveProject(const juce::File& f) {
+    std::string text;
+    read([&](const mt::Song& s) { text = mt::songToJson(s).dump(1); });
+    if (!f.replaceWithText(juce::String(juce::CharPointer_UTF8(text.c_str())), false, false, "\n")) return "Couldn't write " + f.getFullPathName();
+    return {};
+}
+
+// ---- transport / live ----------------------------------------------------------------------------------------------
+void MaxTrackerProcessor::setInternalPlaying(bool on, double fromStep) {
+    if (on) internalStart_.store(fromStep < 0 ? 0.0 : fromStep);
+    internalPlay_.store(on);
+}
+
+void MaxTrackerProcessor::previewNote(int track, int note, int slot, int vol) {
+    int s1, n1, s2, n2;
+    previewFifo_.prepareToWrite(1, s1, n1, s2, n2);
+    if (n1 > 0) {
+        previews_[size_t(s1)] = {track, note, slot, vol};
+        previewFifo_.finishedWrite(1);
+    }
+}
+
+bool MaxTrackerProcessor::popRecordedNote(int& note, int& velocity) {
+    int s1, n1, s2, n2;
+    recFifo_.prepareToRead(1, s1, n1, s2, n2);
+    if (n1 <= 0) return false;
+    note = recNotes_[size_t(s1)].first;
+    velocity = recNotes_[size_t(s1)].second;
+    recFifo_.finishedRead(1);
+    return true;
+}
+
+// ---- audio ---------------------------------------------------------------------------------------------------------
+bool MaxTrackerProcessor::isBusesLayoutSupported(const BusesLayout& l) const {
+    const auto main = l.getMainOutputChannelSet();
+    if (main != juce::AudioChannelSet::stereo() && main != juce::AudioChannelSet::mono()) return false;
+    for (int i = 1; i < l.outputBuses.size(); ++i) {
+        const auto& b = l.outputBuses.getReference(i);
+        if (!b.isDisabled() && b != juce::AudioChannelSet::stereo()) return false;
+    }
+    for (const auto& b : l.inputBuses)
+        if (!b.isDisabled()) return false;
+    return true;
+}
+
+void MaxTrackerProcessor::prepareToPlay(double sr, int block) {
+    const bool changed = std::abs(sr - sr_) > 0.5 || block > block_;
+    sr_ = sr;
+    block_ = juce::jmax(block_, block, 512);
+    if (changed) {
+        std::unique_ptr<mt::Song> copy;
+        {
+            const juce::SpinLock::ScopedLockType l(lock_);
+            copy = std::make_unique<mt::Song>(*song_);
+        }
+        auto fresh = mt::Rack::build(*copy, sr_, block_, nullptr);
+        const juce::SpinLock::ScopedLockType l(lock_);
+        std::swap(rack_, fresh);
+    }
+    masterNow_ = juce::Decibels::decibelsToGain(masterParam_->get());
+    for (auto& ch : live_) ch.fill({});
+    previewOffs_.clear();
+}
+
+void MaxTrackerProcessor::applyEvent(const mt::SeqEvent& e, bool sound, bool midi, juce::MidiBuffer& out) {
+    const auto& s = *song_;
+    if (e.track < 0 || e.track >= s.trackCount()) return;
+    if (sound) {
+        if (e.type == mt::SeqEvent::Controller) {
+            auto& st = rack_->strips[size_t(e.track)];
+            if (st.own) st.own->controller(e.note, e.velocity);
+            for (auto& ins : st.slots)
+                if (ins) ins->controller(e.note, e.velocity);
+        } else if (auto* ins = rack_->get(e.track, e.slot)) {
+            if (e.type == mt::SeqEvent::NoteOn) ins->noteOn(e.note, e.level);
+            else ins->noteOff(e.note);
+        }
+    }
+    if (midi) {
+        const int ch = juce::jlimit(1, 16, s.tracks[size_t(e.track)].midiChannel);
+        if (e.type == mt::SeqEvent::NoteOn) out.addEvent(juce::MidiMessage::noteOn(ch, e.note, juce::uint8(e.velocity)), e.offset);
+        else if (e.type == mt::SeqEvent::NoteOff) out.addEvent(juce::MidiMessage::noteOff(ch, e.note), e.offset);
+        else out.addEvent(juce::MidiMessage::controllerEvent(ch, e.note, e.velocity), e.offset);
+    }
+}
+
+void MaxTrackerProcessor::liveMidi(const juce::MidiMessage& m, bool sound) {
+    const auto& s = *song_;
+    const int sel = juce::jlimit(0, juce::jmax(0, s.trackCount() - 1), selectedTrack.load());
+    const int ch = juce::jlimit(1, 16, m.getChannel()) - 1;
+    if (m.isNoteOn()) {
+        if (recordArmed.load()) {
+            int s1, n1, s2, n2;
+            recFifo_.prepareToWrite(1, s1, n1, s2, n2);
+            if (n1 > 0) { recNotes_[size_t(s1)] = {m.getNoteNumber(), m.getVelocity()}; recFifo_.finishedWrite(1); }
+        }
+        if (!sound || s.trackCount() == 0) return;
+        const int di = s.tracks[size_t(sel)].defaultInst;
+        const int slot = di >= 1 && di <= mt::kBankSlots ? di - 1 : -1;
+        auto& ln = live_[size_t(ch)][size_t(m.getNoteNumber())];
+        if (ln.track >= 0)
+            if (auto* old = rack_->get(ln.track, ln.slot)) old->noteOff(m.getNoteNumber());
+        if (auto* ins = rack_->get(sel, slot)) {
+            ins->noteOn(m.getNoteNumber(), float(m.getVelocity()) / 255.f);  // the app plays live notes at velocity / 255
+            ln = {sel, slot};
+        }
+    } else if (m.isNoteOff()) {
+        auto& ln = live_[size_t(ch)][size_t(m.getNoteNumber())];
+        if (ln.track >= 0)
+            if (auto* ins = rack_->get(ln.track, ln.slot)) ins->noteOff(m.getNoteNumber());
+        ln = {};
+    } else if (!sound) {
+        return;
+    } else if (m.isPitchWheel()) {
+        const double semis = (m.getPitchWheelValue() - 8192) / 8192.0 * 2.0;
+        auto& st = rack_->strips[size_t(sel)];
+        if (st.own) st.own->setPitchBend(semis);
+        for (auto& ins : st.slots)
+            if (ins) ins->setPitchBend(semis);
+    } else if (m.isAllNotesOff() || m.isAllSoundOff()) {
+        for (auto& st : rack_->strips) {
+            if (st.own) st.own->allNotesOff();
+            for (auto& ins : st.slots)
+                if (ins) ins->allNotesOff();
+        }
+        for (auto& c : live_) c.fill({});
+    } else if (m.isController()) {
+        auto& st = rack_->strips[size_t(sel)];
+        if (st.own) st.own->controller(m.getControllerNumber(), m.getControllerValue());
+        for (auto& ins : st.slots)
+            if (ins) ins->controller(m.getControllerNumber(), m.getControllerValue());
+    }
+}
+
+void MaxTrackerProcessor::render(int from, int to, juce::AudioBuffer<float>& buffer) {
+    if (to <= from) return;
+    const auto& s = *song_;
+    float* mainL = buffer.getNumChannels() > 0 ? buffer.getWritePointer(0) : nullptr;
+    float* mainR = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
+    if (!mainL) return;
+    for (int t = 0; t < s.trackCount() && t < mt::kMaxTracks; ++t) {
+        auto& st = rack_->strips[size_t(t)];
+        if (!st.own) {
+            bool any = false;
+            for (auto& ins : st.slots) any = any || ins != nullptr;
+            if (!any) continue;
+        }
+        const auto& tr = s.tracks[size_t(t)];
+        float ll, rl, lr, rr;
+        panGains(tr.pan, ll, rl, lr, rr);
+        const float vol = tr.volume;
+        // the track's own output pair, when it asks for one and the host turned that bus on
+        float* dstL = mainL;
+        float* dstR = mainR;
+        if (tr.ownOutput) {
+            if (auto* bus = getBus(false, t + 1); bus && bus->isEnabled() && bus->getNumberOfChannels() >= 2) {
+                const int c0 = bus->getChannelIndexInProcessBlockBuffer(0);
+                if (c0 + 1 < buffer.getNumChannels()) {
+                    dstL = buffer.getWritePointer(c0);
+                    dstR = buffer.getWritePointer(c0 + 1);
+                }
+            }
+        }
+        for (int pos = from; pos < to;) {
+            const int c = juce::jmin(to - pos, int(st.l.size()));
+            std::fill(st.l.begin(), st.l.begin() + c, 0.f);
+            std::fill(st.r.begin(), st.r.begin() + c, 0.f);
+            if (st.own) st.own->process(st.l.data(), st.r.data(), c);
+            for (auto& ins : st.slots)
+                if (ins) ins->process(st.l.data(), st.r.data(), c);
+            for (int k = 0; k < c; ++k) {
+                const float l = st.l[size_t(k)] * vol, r = st.r[size_t(k)] * vol;
+                const float ol = l * ll + r * rl, orr = l * lr + r * rr;
+                if (dstR) { dstL[pos + k] += ol; dstR[pos + k] += orr; }
+                else dstL[pos + k] += 0.5f * (ol + orr);
+            }
+            pos += c;
+        }
+    }
+}
+
+void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    for (int c = 0; c < buffer.getNumChannels(); ++c) buffer.clear(c, 0, n);
+    juce::MidiBuffer in;
+    in.swapWith(midi);  // `midi` now collects the output
+
+    // the host's transport and tempo
+    bool hostPlay = false;
+    std::optional<double> hostPpq, hostBpm;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition()) {
+            hostPlay = pos->getIsPlaying() || pos->getIsRecording();
+            if (auto x = pos->getPpqPosition()) hostPpq = *x;
+            if (auto x = pos->getBpm()) hostBpm = *x;
+        }
+    hostPlaying_.store(hostPlay);
+    hostHasTempo_.store(hostBpm.has_value());
+
+    const juce::SpinLock::ScopedLockType l(lock_);
+    auto& s = *song_;
+    s.songMode = songModeParam_->get();
+    s.currentPattern = juce::jlimit(0, juce::jmax(0, int(s.patterns.size()) - 1), patternParam_->get() - 1);
+    const int mode = modeParam_->getIndex();
+    const bool sound = mode != MidiOut, sendMidi = mode != Synths;
+
+    const double bpm = juce::jlimit(20.0, 999.0, hostBpm ? *hostBpm : s.bpm);
+    if (std::abs(bpm - bpmNow_.load()) > 1e-6 || lastMode_ < 0 || rackBpm_ != rack_.get()) {
+        rackBpm_ = rack_.get();
+        for (auto& st : rack_->strips) {
+            if (st.own) st.own->setBpm(bpm);
+            for (auto& ins : st.slots)
+                if (ins) ins->setBpm(bpm);
+        }
+    }
+    bpmNow_.store(bpm);
+    const double sps = bpm / 60.0 * double(s.stepsPerBeat) / sr_;
+
+    bool playing = false;
+    double stepPos = 0;
+    if (followParam_->get() && hostPlay && hostPpq) {
+        playing = true;
+        stepPos = *hostPpq * double(s.stepsPerBeat);
+        internalPlay_.store(false);
+    } else if (internalPlay_.load()) {
+        const double start = internalStart_.exchange(-1);
+        if (start >= 0) internalPos_ = start;
+        playing = true;
+        stepPos = internalPos_;
+        internalPos_ += sps * n;
+    }
+
+    events_.clear();
+    if (panic_.exchange(false) || (lastMode_ >= 0 && mode != lastMode_)) {
+        // release everything on both sides (the mode may just have changed)
+        seq_.allNotesOff(events_, 0);
+        const bool midiToo = (lastMode_ >= 0 && lastMode_ != Synths) || sendMidi;
+        for (auto& e : events_) applyEvent(e, true, midiToo, midi);
+        events_.clear();
+        for (auto& st : rack_->strips) {
+            if (st.own) st.own->allNotesOff();
+            for (auto& ins : st.slots)
+                if (ins) ins->allNotesOff();
+        }
+        if (midiToo)
+            for (const auto& tr : s.tracks) midi.addEvent(juce::MidiMessage::allNotesOff(juce::jlimit(1, 16, tr.midiChannel)), 0);
+        for (auto& c : live_) c.fill({});
+    }
+    lastMode_ = mode;
+
+    seq_.process(s, playing, stepPos, sps, n, events_);
+
+    // editor auditions (block start) and their note-offs
+    for (size_t i = 0; i < previewOffs_.size();) {
+        auto& p = previewOffs_[i];
+        p.samplesLeft -= n;
+        if (p.samplesLeft <= 0) {
+            mt::SeqEvent off;
+            off.type = mt::SeqEvent::NoteOff;
+            off.track = p.track; off.slot = p.slot; off.note = p.note; off.offset = 0;
+            applyEvent(off, sound, sendMidi, midi);
+            previewOffs_[i] = previewOffs_.back();
+            previewOffs_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    {
+        int s1, n1, s2, n2;
+        previewFifo_.prepareToRead(previewFifo_.getNumReady(), s1, n1, s2, n2);
+        auto fire = [&](const Preview& p) {
+            if (p.track < 0 || p.track >= s.trackCount()) return;
+            mt::SeqEvent on;
+            on.type = mt::SeqEvent::NoteOn;
+            on.track = p.track; on.slot = p.slot; on.note = p.note;
+            on.velocity = p.vol >= 0 ? juce::jmax(1, p.vol) : 96;
+            on.level = float(p.vol >= 0 ? p.vol : 0x40) / 255.f;
+            applyEvent(on, sound, sendMidi, midi);
+            if (previewOffs_.size() < 64) previewOffs_.push_back({p.track, p.slot, p.note, int(sr_ * 0.25)});
+        };
+        for (int i = 0; i < n1; ++i) fire(previews_[size_t(s1 + i)]);
+        for (int i = 0; i < n2; ++i) fire(previews_[size_t(s2 + i)]);
+        previewFifo_.finishedRead(n1 + n2);
+    }
+
+    // walk the block: render up to each event, then apply it (sequencer events and the MIDI input, in time order)
+    const bool thru = sendMidi && thruParam_->get();
+    size_t ei = 0;
+    auto mi = in.begin();
+    int cur = 0;
+    while (true) {
+        const int te = ei < events_.size() ? events_[ei].offset : n;
+        const int tm = mi != in.end() ? juce::jlimit(0, n, (*mi).samplePosition) : n;
+        const int next = juce::jmin(te, tm, n);
+        if (sound) render(cur, next, buffer);
+        cur = next;
+        if (ei >= events_.size() && mi == in.end()) break;
+        if (te <= tm && ei < events_.size()) {
+            applyEvent(events_[ei], sound, sendMidi, midi);
+            ++ei;
+        } else if (mi != in.end()) {
+            const auto msg = (*mi).getMessage();
+            liveMidi(msg, sound);
+            if (thru) midi.addEvent(msg, juce::jlimit(0, n - 1, (*mi).samplePosition));
+            ++mi;
+        }
+    }
+    if (sound && cur < n) render(cur, n, buffer);
+
+    // master
+    const float target = juce::Decibels::decibelsToGain(masterParam_->get(), -48.f) * s.masterVolume;
+    for (int c = 0; c < buffer.getNumChannels(); ++c) buffer.applyGainRamp(c, 0, n, masterNow_, target);
+    masterNow_ = target;
+    for (int c = 0; c < buffer.getNumChannels(); ++c) {
+        float* d = buffer.getWritePointer(c);
+        for (int k = 0; k < n; ++k)
+            if (!std::isfinite(d[k])) d[k] = 0.f;
+    }
+}
+
+// ---- state ---------------------------------------------------------------------------------------------------------
+void MaxTrackerProcessor::getStateInformation(juce::MemoryBlock& dest) {
+    std::string json;
+    read([&](const mt::Song& s) { json = mt::songToJson(s).dump(); });
+    juce::MemoryOutputStream packed;
+    {
+        juce::GZIPCompressorOutputStream gz(packed, 6);
+        gz.write(json.data(), json.size());
+    }
+    juce::XmlElement x("MAXTRACKER");
+    x.setAttribute("version", 1);
+    x.setAttribute("mode", modeParam_->getIndex());
+    x.setAttribute("followHost", followParam_->get() ? 1 : 0);
+    x.setAttribute("songMode", songModeParam_->get() ? 1 : 0);
+    x.setAttribute("pattern", patternParam_->get());
+    x.setAttribute("master", double(masterParam_->get()));
+    x.setAttribute("midiThru", thruParam_->get() ? 1 : 0);
+    x.setAttribute("selectedTrack", selectedTrack.load());
+    x.createNewChildElement("SONG")->addTextElement(packed.getMemoryBlock().toBase64Encoding());
+    copyXmlToBinary(x, dest);
+}
+
+void MaxTrackerProcessor::setStateInformation(const void* data, int size) {
+    auto x = getXmlFromBinary(data, size);
+    if (!x || !x->hasTagName("MAXTRACKER")) return;
+    if (auto* sj = x->getChildByName("SONG")) {
+        juce::MemoryBlock packed;
+        if (packed.fromBase64Encoding(sj->getAllSubText().trim())) {
+            juce::MemoryInputStream mis(packed, false);
+            juce::GZIPDecompressorInputStream gz(mis);
+            const auto text = gz.readEntireStreamAsString();
+            try {
+                auto s = mt::songFromJson(nlohmann::ordered_json::parse(text.toStdString()));
+                replaceSong(std::move(s));
+                lastStateError = {};
+            } catch (const std::exception& e) {
+                lastStateError = "Couldn't restore the song: " + juce::String(e.what());
+            }
+        }
+    }
+    auto setParam = [](juce::RangedAudioParameter* p, float v) { p->setValueNotifyingHost(p->convertTo0to1(v)); };
+    setParam(modeParam_, float(x->getIntAttribute("mode", 0)));
+    setParam(followParam_, float(x->getIntAttribute("followHost", 1)));
+    setParam(songModeParam_, float(x->getIntAttribute("songMode", 0)));
+    setParam(patternParam_, float(x->getIntAttribute("pattern", 1)));
+    setParam(masterParam_, float(x->getDoubleAttribute("master", 0.0)));
+    setParam(thruParam_, float(x->getIntAttribute("midiThru", 1)));
+    selectedTrack.store(x->getIntAttribute("selectedTrack", 0));
+}
+
+juce::AudioProcessorEditor* MaxTrackerProcessor::createEditor() { return new MaxTrackerEditor(*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MaxTrackerProcessor(); }

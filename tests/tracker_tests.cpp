@@ -1,0 +1,334 @@
+// Tests for the tracker core (no JUCE): notes, project files, the sequencer's timing and step semantics, and every
+// instrument making sound.   max_tracker_tests [path/to/app_project.json]
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "instruments.hpp"
+#include "presets.hpp"
+#include "rack.hpp"
+#include "sequencer.hpp"
+#include "song.hpp"
+
+using namespace mt;
+
+static int failures = 0, checks = 0;
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        ++checks;                                                                  \
+        if (!(cond)) {                                                             \
+            ++failures;                                                            \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);            \
+        }                                                                          \
+    } while (0)
+
+// Runs the sequencer over `seconds` in blocks; returns every event with its absolute sample time in `time`.
+struct Ev { SeqEvent e; long long time; };
+static std::vector<Ev> run(const Song& s, double seconds, double bpm = 120, double sr = 48000, int block = 512, double startStep = 0,
+                           Sequencer* seqIn = nullptr) {
+    Sequencer local;
+    Sequencer& seq = seqIn ? *seqIn : local;
+    std::vector<Ev> all;
+    std::vector<SeqEvent> out;
+    const double sps = bpm / 60.0 * 4.0 / sr;
+    const long long total = (long long)(seconds * sr);
+    for (long long t = 0; t < total; t += block) {
+        out.clear();
+        seq.process(s, true, startStep + double(t) * sps, sps, block, out);
+        for (auto& e : out) all.push_back({e, t + e.offset});
+    }
+    return all;
+}
+
+static std::vector<Ev> filter(const std::vector<Ev>& v, SeqEvent::Type type, int track = -1) {
+    std::vector<Ev> o;
+    for (auto& e : v)
+        if (e.e.type == type && (track < 0 || e.e.track == track)) o.push_back(e);
+    return o;
+}
+
+static float renderPeak(Instrument& ins, int note, float level, double sr = 48000, int frames = 24000) {
+    ins.prepare(sr);
+    ins.setBpm(120);
+    std::vector<float> L(512), R(512);
+    float peak = 0;
+    ins.noteOn(note, level);
+    for (int done = 0; done < frames; done += 512) {
+        std::fill(L.begin(), L.end(), 0.f);
+        std::fill(R.begin(), R.end(), 0.f);
+        if (done == frames / 2) ins.noteOff(note);
+        ins.process(L.data(), R.data(), 512);
+        for (int k = 0; k < 512; ++k) {
+            if (!std::isfinite(L[size_t(k)]) || !std::isfinite(R[size_t(k)])) return -1;
+            peak = std::max(peak, std::max(std::abs(L[size_t(k)]), std::abs(R[size_t(k)])));
+        }
+    }
+    return peak;
+}
+
+int main(int argc, char** argv) {
+    // ---- notes ----
+    CHECK(noteName(60) == "C-4");
+    CHECK(noteName(61) == "C#4");
+    CHECK(noteName(0) == "C--1");
+    for (int m = 0; m < 128; ++m) CHECK(parseNote(noteName(m)) == m);
+    CHECK(parseNote("off") == kNoteOff);
+    CHECK(parseNote("---") == kNoteEmpty);
+    CHECK(parseNote("C4") == kNoteEmpty);  // the app needs 3 characters too
+
+    // ---- base64 / wav ----
+    {
+        SampleData sd;
+        sd.rate = 44100;
+        sd.ch.assign(1, std::vector<float>(4410));
+        for (size_t i = 0; i < sd.ch[0].size(); ++i) sd.ch[0][i] = 0.5f * float(std::sin(2 * M_PI * 261.6 * double(i) / 44100.0));
+        const auto b64 = encodeWav16(sd);
+        const auto bytes = base64Decode(b64);
+        auto back = decodeWav(bytes.data(), bytes.size());
+        CHECK(back && back->frames() == 4410 && std::abs(back->rate - 44100) < 1e-9);
+        CHECK(back && std::abs(back->ch[0][100] - sd.ch[0][100]) < 1e-3);
+    }
+
+    // ---- sequencer timing: 120 BPM, 48 kHz → a step is 6000 samples ----
+    {
+        Song s = Song::blank(2, 16);
+        s.patterns[0].at(0, 0).note = 60;
+        s.patterns[0].at(0, 4).note = 62;
+        s.patterns[0].at(0, 4).vol = 100;
+        s.patterns[0].at(1, 1).note = 48;
+        auto ev = run(s, 2.1);  // 16.8 steps: the pattern loops once
+        auto on = filter(ev, SeqEvent::NoteOn, 0), off = filter(ev, SeqEvent::NoteOff, 0);
+        CHECK(on.size() == 3);
+        if (on.size() >= 3) {
+            CHECK(on[0].time == 0 && on[0].e.note == 60 && on[0].e.velocity == 96);
+            CHECK(std::abs(on[0].e.level - 64.f / 255.f) < 1e-6);
+            CHECK(on[1].time == 24000 && on[1].e.note == 62 && on[1].e.velocity == 100);
+            CHECK(std::abs(on[1].e.level - 100.f / 255.f) < 1e-6);
+            CHECK(on[2].time == 96000);  // loop
+        }
+        CHECK(!off.empty() && off[0].time == 5400);  // 90% of the step
+        auto on1 = filter(ev, SeqEvent::NoteOn, 1);
+        CHECK(!on1.empty() && on1[0].time == 6000);
+        // block size must not matter
+        auto ev2 = run(s, 2.1, 120, 48000, 97);
+        CHECK(ev2.size() == ev.size());
+        bool same = ev2.size() == ev.size();
+        for (size_t i = 0; same && i < ev.size(); ++i) same = ev[i].time == ev2[i].time && ev[i].e.note == ev2[i].e.note;
+        CHECK(same);
+        // host tempo: 90 BPM → a step is 8000 samples
+        auto ev3 = filter(run(s, 1.0, 90), SeqEvent::NoteOn, 0);
+        CHECK(ev3.size() >= 2 && ev3[1].time == 32000);
+        // starting mid-pattern (host started at bar 1 beat 2 = step 4)
+        auto ev4 = filter(run(s, 0.2, 120, 48000, 512, 4.0), SeqEvent::NoteOn, 0);
+        CHECK(!ev4.empty() && ev4[0].time == 0 && ev4[0].e.note == 62);
+    }
+
+    // ---- song mode, pattern mode ----
+    {
+        Song s = Song::blank(1, 16);
+        s.addPattern(8);
+        s.patterns[0].at(0, 0).note = 60;
+        s.patterns[1].at(0, 0).note = 72;
+        s.order = {0, 1, 1};
+        s.songMode = true;
+        auto on = filter(run(s, 4.1), SeqEvent::NoteOn);
+        CHECK(on.size() >= 4);
+        if (on.size() >= 4) {
+            CHECK(on[0].e.note == 60 && on[0].time == 0);
+            CHECK(on[1].e.note == 72 && on[1].time == 16 * 6000);
+            CHECK(on[2].e.note == 72 && on[2].time == 24 * 6000);
+            CHECK(on[3].e.note == 60 && on[3].time == 32 * 6000);  // song loops
+        }
+        int p, st, oi;
+        Sequencer::locate(s, 20, p, st, oi);
+        CHECK(p == 1 && st == 4 && oi == 1);
+        s.songMode = false;
+        s.currentPattern = 1;
+        auto on2 = filter(run(s, 1.5), SeqEvent::NoteOn);
+        CHECK(on2.size() == 2 && on2[0].e.note == 72 && on2[1].time == 8 * 6000);
+    }
+
+    // ---- step semantics: OFF, HOLD, RT, PR, SD, GL, chords, drums, CC, mute / solo ----
+    {
+        Song s = Song::blank(6, 16);
+        auto& P = s.patterns[0];
+        P.at(0, 0).note = 60; std::snprintf(P.at(0, 0).fx1, 3, "RT"); P.at(0, 0).fv1 = 0;          // 2 hits
+        P.at(1, 0).note = 60; P.at(1, 0).pr = 0;                                                     // never
+        P.at(2, 0).note = 60; std::snprintf(P.at(2, 0).fx2, 3, "SD"); P.at(2, 0).fv2 = 127;        // +0.9 step
+        P.at(3, 0).note = 48; P.at(3, 0).chordN = 3; P.at(3, 0).chord = {0, 3, 7};
+        P.at(4, 0).drums[0] = 120; P.at(4, 0).drums[7] = 80;
+        P.at(5, 0).note = 50; P.at(5, 0).cc1 = 74; P.at(5, 0).ccv1 = 33;
+        s.tracks[5].hold = true;
+        P.at(5, 6).note = kNoteOff;
+        auto ev = run(s, 1.0);
+        auto rt = filter(ev, SeqEvent::NoteOn, 0);
+        CHECK(rt.size() == 2 && rt.size() == 2 && rt[1].time == 3000);
+        CHECK(filter(ev, SeqEvent::NoteOn, 1).empty());
+        auto sd = filter(ev, SeqEvent::NoteOn, 2);
+        CHECK(sd.size() == 1 && sd[0].time == 5400);
+        auto ch = filter(ev, SeqEvent::NoteOn, 3);
+        CHECK(ch.size() == 3 && ch[0].e.note == 48 && ch[1].e.note == 51 && ch[2].e.note == 55);
+        auto dr = filter(ev, SeqEvent::NoteOn, 4);
+        CHECK(dr.size() == 2 && dr[0].e.note == 36 && dr[0].e.velocity == 120 && dr[1].e.note == 42);
+        auto cc = filter(ev, SeqEvent::Controller, 5);
+        CHECK(cc.size() == 1 && cc[0].e.note == 74 && cc[0].e.velocity == 33);
+        auto hoff = filter(ev, SeqEvent::NoteOff, 5);
+        CHECK(hoff.size() == 1 && hoff[0].time == 6 * 6000);  // HOLD: until the OFF
+        // mute / solo
+        s.tracks[0].mute = true;
+        CHECK(filter(run(s, 0.5), SeqEvent::NoteOn, 0).empty());
+        s.tracks[0].mute = false;
+        s.tracks[3].solo = true;
+        auto solo = filter(run(s, 0.5), SeqEvent::NoteOn);
+        bool onlyThree = !solo.empty();
+        for (auto& e : solo) onlyThree = onlyThree && e.e.track == 3;
+        CHECK(onlyThree);
+    }
+    {
+        // GL: the gate reaches 8% into the next step; the same pitch next step must not be cut by the late off
+        Song s = Song::blank(1, 16);
+        s.patterns[0].at(0, 0).note = 60; std::snprintf(s.patterns[0].at(0, 0).fx1, 3, "GL");
+        s.patterns[0].at(0, 1).note = 60;
+        auto ev = run(s, 0.3);
+        // order: on@0, off@6000 (moved up from 6480), on@6000, off@11400
+        int ons = 0, offs = 0;
+        long long lastOn = -1, lastOff = -1;
+        for (auto& e : ev) {
+            if (e.e.type == SeqEvent::NoteOn) { ++ons; lastOn = e.time; }
+            if (e.e.type == SeqEvent::NoteOff) { ++offs; lastOff = e.time; }
+        }
+        CHECK(ons == 2 && offs == 2 && lastOn == 6000 && lastOff == 11400);
+        bool offBeforeOn = false;
+        for (size_t i = 0; i + 1 < ev.size(); ++i)
+            if (ev[i].e.type == SeqEvent::NoteOff && ev[i].time == 6000 && ev[i + 1].e.type == SeqEvent::NoteOn) offBeforeOn = true;
+        CHECK(offBeforeOn);
+    }
+    {
+        // a jump (host loop) releases what sounds
+        Song s = Song::blank(1, 16);
+        s.tracks[0].hold = true;
+        s.patterns[0].at(0, 0).note = 60;
+        Sequencer seq;
+        std::vector<SeqEvent> out;
+        const double sps = 120 / 60.0 * 4 / 48000;
+        seq.process(s, true, 0, sps, 512, out);
+        CHECK(out.size() == 1 && out[0].type == SeqEvent::NoteOn);
+        out.clear();
+        seq.process(s, true, 512 * sps, sps, 512, out);
+        CHECK(out.empty());
+        out.clear();
+        seq.process(s, true, 8.0, sps, 512, out);  // jumped
+        CHECK(out.size() == 1 && out[0].type == SeqEvent::NoteOff);
+        out.clear();
+        seq.process(s, false, 0, sps, 512, out);   // stopped
+        CHECK(out.empty() && !seq.anySounding());
+    }
+
+    // ---- project files: the app's own project (made with the app's code: tests/make_app_project.mjs) ----
+    if (argc > 1) {
+        std::ifstream f(argv[1]);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::vector<std::string> warn;
+        Song s = songFromJson(nlohmann::ordered_json::parse(ss.str()), &warn);
+        for (auto& w : warn) std::printf("  import note: %s\n", w.c_str());
+        CHECK(s.trackCount() == 5);
+        CHECK(std::abs(s.bpm - 126) < 1e-9 && s.songMode && s.order == std::vector<int>({0, 1, 1}));
+        CHECK(s.patterns.size() == 2 && s.patterns[0].length == 16 && s.patterns[1].length == 32);
+        CHECK(s.tracks[0].own.engine == "juno106" && s.tracks[2].own.engine == "sawtooth" && s.tracks[3].own.engine == "kick");
+        CHECK(s.tracks[1].midiChannel == 5 && s.tracks[4].defaultInst == 2);
+        CHECK(s.bank[0].engine == "subbass" && s.bank[1].engine == "maxsynth" && !s.bank[30].valid());
+        const auto& c = s.patterns[0].at(0, 0);
+        CHECK(c.note == 60 && c.vol == 100 && c.chordN == 3 && c.chord[1] == 3 && c.chordSym == "Cm");
+        CHECK(s.patterns[0].at(0, 8).note == kNoteOff);
+        CHECK(s.patterns[0].at(1, 0).inst == 1 && s.patterns[0].at(1, 0).fx("RT") == 0);
+        CHECK(s.patterns[0].at(1, 4).fx("GL") == 1 && s.patterns[0].at(1, 4).fx("SD") == 64);
+        CHECK(s.patterns[0].at(2, 2).pr == 0 && s.patterns[0].at(4, 12).cc1 == 74);
+        CHECK(s.patterns[1].at(3, 0).drums[0] == 120 && s.patterns[1].at(3, 0).drums[7] == 80);
+        // round trip: write → read → identical steps
+        auto j = songToJson(s);
+        Song back = songFromJson(nlohmann::ordered_json::parse(j.dump()));
+        bool same = back.patterns.size() == s.patterns.size();
+        for (size_t p = 0; same && p < s.patterns.size(); ++p)
+            for (int t = 0; same && t < s.trackCount(); ++t)
+                for (int k = 0; same && k < s.patterns[p].length; ++k) {
+                    const auto &a = s.patterns[p].at(t, k), &b = back.patterns[p].at(t, k);
+                    same = a.note == b.note && a.inst == b.inst && a.vol == b.vol && a.pr == b.pr && a.cc1 == b.cc1 && a.ccv1 == b.ccv1 &&
+                           std::string(a.fx1) == b.fx1 && std::string(a.fx2) == b.fx2 && a.fv1 == b.fv1 && a.fv2 == b.fv2 &&
+                           a.chordN == b.chordN && a.drums == b.drums;
+                }
+        CHECK(same);
+        CHECK(back.tracks[0].extra.contains("fx") && back.extra.contains("theme"));  // the app's other settings survive
+        CHECK(back.bank[0].patch == s.bank[0].patch);
+        // it plays
+        auto on = filter(run(s, 1.0, 126), SeqEvent::NoteOn);
+        CHECK(on.size() >= 6);
+        // every needed instrument builds
+        auto rack = Rack::build(s, 48000, 512, nullptr);
+        CHECK(rack->get(0, -1) && rack->get(1, 0) && rack->get(4, 1) && rack->get(3, -1));
+        CHECK(!rack->needsRebuild(s));
+        s.tracks[0].own.engine = "dx7";
+        CHECK(rack->needsRebuild(s));
+        auto rack2 = Rack::build(s, 48000, 512, rack.get());
+        CHECK(rack2->strips[1].adopt[1]);  // slot 1 on track 2 unchanged → reused
+        rack2->adopt(*rack, s);
+        CHECK(rack2->get(1, 0) && !rack->get(1, 0) && rack2->get(0, -1)->identity() == "engine:dx7");
+    } else {
+        std::printf("  (no app project given: project-file checks skipped)\n");
+    }
+
+    // ---- every engine plays every 10th preset; the plain voices and a sample play ----
+    {
+        int engines = 0, presetsPlayed = 0, silent = 0, broken = 0;
+        for (const auto& b : presetBanks()) {
+            const auto* spec = maxdesk::synth::engine(b.kind);
+            CHECK(spec != nullptr);
+            if (!spec) continue;
+            ++engines;
+            const bool drum = std::string(b.kind) == "rd9" || std::string(b.kind) == "tr8" || std::string(b.kind) == "mc303" ||
+                              std::string(b.kind) == "tr808";
+            for (int i = 0; i < b.count; i += 10) {
+                Sound snd;
+                snd.engine = b.kind;
+                auto patch = maxdesk::synth::defaults(*spec);
+                for (int k = 0; k < b.params && k < int(patch.size()); ++k) patch[size_t(k)] = b.values[size_t(i) * size_t(b.params) + size_t(k)];
+                snd.patch = maxdesk::synth::patchToJson(*spec, patch);
+                auto ins = makeInstrument(snd);
+                // the vocoder needs a modulator; it is checked for NaN only
+                const float pk = renderPeak(*ins, drum ? 36 : 60, 100.f / 255.f);
+                ++presetsPlayed;
+                if (pk < 0) ++broken;
+                else if (pk < 1e-4f && std::string(b.kind) != "vocoder") {
+                    ++silent;
+                    std::printf("  silent: %s preset %d %s\n", b.kind, i, b.names[i]);
+                }
+            }
+        }
+        std::printf("  engines %d, presets played %d, silent %d, broken %d\n", engines, presetsPlayed, silent, broken);
+        CHECK(engines == 36);
+        CHECK(broken == 0);
+        CHECK(silent <= presetsPlayed / 50);  // a few presets are pads with slow attacks or need held notes
+        for (const char* k : {"square", "sawtooth", "triangle", "sine", "fm", "noise", "kick"}) {
+            Sound snd;
+            snd.engine = k;
+            snd.patch = {{"modRatio", 2}, {"modIndex", 100}};
+            auto ins = makeInstrument(snd);
+            const float pk = renderPeak(*ins, 60, 64.f / 255.f);
+            CHECK(pk > 0.05f && pk < 1.0f);
+        }
+        Sound smp;
+        smp.engine = "sample";
+        auto sd = std::make_shared<SampleData>();
+        sd->rate = 44100;
+        sd->ch.assign(1, std::vector<float>(44100, 0.5f));
+        smp.sample = sd;
+        auto ins = makeInstrument(smp);
+        CHECK(renderPeak(*ins, 72, 0.5f) > 0.1f);
+    }
+
+    std::printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

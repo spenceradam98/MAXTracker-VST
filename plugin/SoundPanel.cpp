@@ -1,0 +1,456 @@
+#include "SoundPanel.h"
+
+#include <juce_audio_formats/juce_audio_formats.h>
+
+#include "Theme.h"
+#include "Util.h"
+
+namespace syn = maxdesk::synth;
+
+// ---- the engine's parameters: one row each (knob = slider, selector = menu, switch = toggle) ----------------------
+class SoundPanel::ParamList : public juce::Component {
+public:
+    std::function<void(int, double)> onChange;
+
+    void build(const syn::EngineSpec* spec, const syn::Patch& values) {
+        rows_.clear();
+        removeAllChildren();
+        spec_ = spec;
+        if (!spec) { setSize(getWidth(), 10); return; }
+        // grouped like the tracker's panels
+        std::vector<bool> placed(spec->params.size(), false);
+        std::vector<std::pair<juce::String, std::vector<int>>> groups;
+        for (const auto& g : spec->groups) {
+            std::vector<int> ids;
+            for (int i : g.params)
+                if (i >= 0 && i < int(spec->params.size()) && !placed[size_t(i)]) { ids.push_back(i); placed[size_t(i)] = true; }
+            if (!ids.empty()) groups.emplace_back(util::utf8(g.label).toUpperCase(), ids);
+        }
+        std::vector<int> rest;
+        for (int i = 0; i < int(spec->params.size()); ++i)
+            if (!placed[size_t(i)]) rest.push_back(i);
+        if (!rest.empty()) groups.emplace_back("MORE", rest);
+        for (auto& [label, ids] : groups) {
+            auto row = std::make_unique<Row>();
+            row->header = label;
+            rows_.push_back(std::move(row));
+            for (int i : ids) addRow(i, values);
+        }
+        layout();
+    }
+
+    void setValues(const syn::Patch& v) {
+        for (auto& r : rows_) {
+            if (r->index < 0 || r->index >= int(v.size())) continue;
+            const double x = v[size_t(r->index)];
+            if (r->slider && !r->slider->isMouseButtonDown()) { r->slider->setValue(x, juce::dontSendNotification); r->slider->updateText(); }
+            if (r->combo) r->combo->setSelectedItemIndex(int(std::lround(x)), juce::dontSendNotification);
+            if (r->toggle) r->toggle->setToggleState(x > 0.5, juce::dontSendNotification);
+        }
+    }
+
+    void resized() override { layout(); }
+
+    void paint(juce::Graphics& g) override {
+        for (auto& r : rows_)
+            if (r->index < 0) {
+                g.setColour(theme::accent);
+                g.setFont(theme::ui(11.5f, true));
+                g.drawText(r->header, r->bounds.withTrimmedLeft(2), juce::Justification::bottomLeft);
+                g.setColour(theme::line);
+                g.fillRect(r->bounds.getX(), r->bounds.getBottom() - 1, r->bounds.getWidth(), 1);
+            }
+    }
+
+private:
+    struct Row {
+        int index = -1;
+        juce::String header;
+        juce::Rectangle<int> bounds;
+        std::unique_ptr<juce::Label> label;
+        std::unique_ptr<juce::Slider> slider;
+        std::unique_ptr<juce::ComboBox> combo;
+        std::unique_ptr<juce::ToggleButton> toggle;
+    };
+
+    void addRow(int i, const syn::Patch& values) {
+        const auto& p = spec_->params[size_t(i)];
+        auto row = std::make_unique<Row>();
+        row->index = i;
+        row->label = std::make_unique<juce::Label>("", util::utf8(p.label).toUpperCase());
+        row->label->setFont(theme::ui(11.5f));
+        row->label->setColour(juce::Label::textColourId, theme::dim);
+        if (!p.hint.empty()) row->label->setTooltip(util::utf8(p.hint));
+        addAndMakeVisible(*row->label);
+        const double v = i < int(values.size()) ? values[size_t(i)] : p.init;
+        if (p.kind == 's') {
+            row->combo = std::make_unique<juce::ComboBox>();
+            int id = 1;
+            for (const auto& o : p.options) row->combo->addItem(util::utf8(o).toUpperCase(), id++);
+            row->combo->setSelectedItemIndex(int(std::lround(v)), juce::dontSendNotification);
+            row->combo->onChange = [this, i, c = row->combo.get()] { if (onChange) onChange(i, double(c->getSelectedItemIndex())); };
+            addAndMakeVisible(*row->combo);
+        } else if (p.kind == 'w') {
+            row->toggle = std::make_unique<juce::ToggleButton>("");
+            row->toggle->setToggleState(v > 0.5, juce::dontSendNotification);
+            row->toggle->onClick = [this, i, t = row->toggle.get()] { if (onChange) onChange(i, t->getToggleState() ? 1.0 : 0.0); };
+            addAndMakeVisible(*row->toggle);
+        } else {
+            row->slider = std::make_unique<juce::Slider>(juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
+            const double lo = p.min, hi = p.max > p.min ? p.max : p.min + 1;
+            juce::NormalisableRange<double> range(
+                lo, hi, [p](double, double, double x) { return syn::fromNorm(p, x); },
+                [p](double, double, double x) { return syn::toNorm(p, x); },
+                [p](double, double, double x) { return syn::fromNorm(p, syn::toNorm(p, x)); });
+            row->slider->setNormalisableRange(range);
+            row->slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 62, 18);
+            row->slider->textFromValueFunction = [p](double x) { return util::utf8(syn::display(p, x)); };
+            row->slider->setDoubleClickReturnValue(true, p.init);
+            row->slider->setValue(v, juce::dontSendNotification);
+            row->slider->updateText();
+            row->slider->onValueChange = [this, i, s = row->slider.get()] { if (onChange) onChange(i, s->getValue()); };
+            addAndMakeVisible(*row->slider);
+        }
+        rows_.push_back(std::move(row));
+    }
+
+    void layout() {
+        int y = 0;
+        const int w = getWidth();
+        for (auto& r : rows_) {
+            if (r->index < 0) {
+                r->bounds = {0, y, w, 24};
+                y += 26;
+                continue;
+            }
+            r->bounds = {0, y, w, 22};
+            r->label->setBounds(0, y, 104, 22);
+            auto ctl = juce::Rectangle<int>(106, y + 1, w - 108, 20);
+            if (r->slider) r->slider->setBounds(ctl);
+            if (r->combo) r->combo->setBounds(ctl);
+            if (r->toggle) r->toggle->setBounds(ctl.withWidth(30));
+            y += 23;
+        }
+        if (getHeight() != y + 6) setSize(w, y + 6);
+    }
+
+    const syn::EngineSpec* spec_ = nullptr;
+    std::vector<std::unique_ptr<Row>> rows_;
+};
+
+// ---- the panel ------------------------------------------------------------------------------------------------------
+SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
+    params_ = std::make_unique<ParamList>();
+    auto setupLabel = [this](juce::Label& l, const juce::String& t) {
+        l.setText(t, juce::dontSendNotification);
+        l.setFont(theme::ui(11.5f, true));
+        l.setColour(juce::Label::textColourId, theme::dim);
+        addAndMakeVisible(l);
+    };
+    title_.setFont(theme::ui(15.f, true));
+    addAndMakeVisible(title_);
+    setupLabel(chLabel_, "MIDI CH");
+    setupLabel(volLabel_, "LEVEL");
+    setupLabel(panLabel_, "PAN");
+    setupLabel(defLabel_, "PLAYS");
+    setupLabel(soundLabel_, "EDIT SOUND");
+    setupLabel(engineLabel_, "ENGINE");
+
+    name_.setFont(theme::ui(13.f));
+    name_.setTooltip("Track name");
+    name_.onReturnKey = name_.onFocusLost = [this] {
+        const auto n = name_.getText().trim().toUpperCase().substring(0, 24).toStdString();
+        editTrack([&](mt::Track& t) { t.name = n; });
+    };
+    addAndMakeVisible(name_);
+
+    for (int c = 1; c <= 16; ++c) channel_.addItem("CH " + juce::String(c), c);
+    channel_.setTooltip("The MIDI channel this track's notes go out on (MIDI OUT mode)");
+    channel_.onChange = [this] { if (!updating_) { const int c = channel_.getSelectedId(); editTrack([&](mt::Track& t) { t.midiChannel = c; }); } };
+    addAndMakeVisible(channel_);
+
+    vol_.setSliderStyle(juce::Slider::LinearHorizontal);
+    vol_.setRange(0.0, 1.5, 0.01);
+    vol_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 48, 18);
+    vol_.textFromValueFunction = [](double v) { return juce::String(juce::roundToInt(v * 100)) + "%"; };
+    vol_.setDoubleClickReturnValue(true, 0.8);
+    vol_.onValueChange = [this] { if (!updating_) { const float v = float(vol_.getValue()); editTrack([&](mt::Track& t) { t.volume = v; }); } };
+    addAndMakeVisible(vol_);
+    pan_.setSliderStyle(juce::Slider::LinearHorizontal);
+    pan_.setRange(-1.0, 1.0, 0.01);
+    pan_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 48, 18);
+    pan_.textFromValueFunction = [](double v) {
+        const int x = juce::roundToInt(v * 100);
+        return x == 0 ? juce::String("C") : (x < 0 ? "L" + juce::String(-x) : "R" + juce::String(x));
+    };
+    pan_.setDoubleClickReturnValue(true, 0.0);
+    pan_.updateText();
+    vol_.updateText();
+    pan_.onValueChange = [this] { if (!updating_) { const float v = float(pan_.getValue()); editTrack([&](mt::Track& t) { t.pan = v; }); } };
+    addAndMakeVisible(pan_);
+
+    hold_.setTooltip("On: a note sounds until the next note or OFF. Off: one step, like MAX Tracker");
+    hold_.onClick = [this] { const bool on = hold_.getToggleState(); editTrack([&](mt::Track& t) { t.hold = on; }); };
+    addAndMakeVisible(hold_);
+    ownOut_.setTooltip("Play this track on its own output pair (Track N) instead of the main mix");
+    ownOut_.onClick = [this] { const bool on = ownOut_.getToggleState(); editTrack([&](mt::Track& t) { t.ownOutput = on; }); };
+    addAndMakeVisible(ownOut_);
+
+    defaultInst_.setTooltip("What a note with no INS plays: the track's own sound, or a bank slot");
+    defaultInst_.onChange = [this] {
+        if (updating_) return;
+        const int id = defaultInst_.getSelectedId();
+        editTrack([&](mt::Track& t) { t.defaultInst = id <= 1 ? -1 : id - 1; }, true);
+        target_ = id <= 1 ? -1 : id - 2;
+        refresh(true);
+    };
+    addAndMakeVisible(defaultInst_);
+
+    target_box_.setTooltip("Which sound to edit: the track's own, or one of the 48 bank slots");
+    target_box_.onChange = [this] {
+        if (updating_) return;
+        const int id = target_box_.getSelectedId();
+        target_ = id <= 1 ? -1 : id - 2;
+        refresh(true);
+    };
+    addAndMakeVisible(target_box_);
+
+    {
+        int id = 1;
+        engine_.addItem("EMPTY", 1000);
+        engine_.addSeparator();
+        for (const auto& c : util::engineChoices()) engine_.addItem(c.label, id++);
+    }
+    engine_.onChange = [this] {
+        if (updating_) return;
+        const int id = engine_.getSelectedId();
+        if (id == 1000) {
+            if (target_ < 0) return;  // a track always has a sound
+            editSound([](mt::Sound& s) { s = mt::Sound{}; });
+        } else if (id >= 1 && id <= int(util::engineChoices().size())) {
+            const auto kind = util::engineChoices()[size_t(id - 1)].kind;
+            editSound([&](mt::Sound& s) { util::setEngine(s, kind); });
+            if (kind == "sample") loadSample();
+        }
+    };
+    addAndMakeVisible(engine_);
+
+    preset_.setTooltip("Presets (MAX Tracker Mini firmware v10 patches)");
+    preset_.onClick = [this] { showPresetMenu(); };
+    prev_.onClick = [this] { stepPreset(-1); };
+    next_.onClick = [this] { stepPreset(1); };
+    loadSample_.onClick = [this] { loadSample(); };
+    addAndMakeVisible(preset_);
+    addAndMakeVisible(prev_);
+    addAndMakeVisible(next_);
+    addChildComponent(loadSample_);
+
+    params_->onChange = [this](int index, double value) {
+        editSound([&](mt::Sound& s) {
+            const auto* spec = syn::engine(s.engine);
+            if (!spec) return;
+            auto patch = mt::patchOf(*spec, s);
+            if (index < int(patch.size())) patch[size_t(index)] = value;
+            s.patch = syn::patchToJson(*spec, patch);
+            s.preset = -1;
+        });
+    };
+    viewport_.setViewedComponent(params_.get(), false);
+    viewport_.setScrollBarsShown(true, false);
+    addAndMakeVisible(viewport_);
+    refresh(true);
+}
+
+SoundPanel::~SoundPanel() { viewport_.setViewedComponent(nullptr, false); }
+
+void SoundPanel::setTrack(int t) {
+    if (t == track_) return;
+    track_ = t;
+    target_ = -2;  // follow the track's default instrument
+    refresh(true);
+}
+
+void SoundPanel::editTrack(const std::function<void(mt::Track&)>& fn, bool sounds) {
+    const int t = track_;
+    proc_.edit([&](mt::Song& s) { if (t < s.trackCount()) fn(s.tracks[size_t(t)]); }, sounds);
+}
+
+void SoundPanel::editSound(const std::function<void(mt::Sound&)>& fn) {
+    const int t = track_, target = target_;
+    proc_.edit([&](mt::Song& s) {
+        if (target >= 0 && target < mt::kBankSlots) fn(s.bank[size_t(target)]);
+        else if (t < s.trackCount()) fn(s.tracks[size_t(t)].own);
+    }, true);
+    refresh(true);
+}
+
+void SoundPanel::refresh(bool force) {
+    const int ver = proc_.songVersion();
+    if (!force && ver == version_) return;
+    version_ = ver;
+    mt::Track tr;
+    std::array<juce::String, mt::kBankSlots> slotNames;
+    bool ok = false;
+    proc_.read([&](const mt::Song& s) {
+        if (s.trackCount() == 0) return;
+        track_ = juce::jlimit(0, s.trackCount() - 1, track_);
+        tr = s.tracks[size_t(track_)];
+        if (target_ == -2) target_ = tr.defaultInst >= 1 ? tr.defaultInst - 1 : -1;
+        sound_ = target_ >= 0 ? s.bank[size_t(target_)] : tr.own;
+        for (int i = 0; i < mt::kBankSlots; ++i) slotNames[size_t(i)] = s.bank[size_t(i)].valid() ? util::soundLabel(s.bank[size_t(i)]) : juce::String("-");
+        ok = true;
+    });
+    if (!ok) return;
+    const juce::ScopedValueSetter<bool> u(updating_, true);
+    title_.setText("TRACK " + juce::String(track_ + 1).paddedLeft('0', 2), juce::dontSendNotification);
+    title_.setColour(juce::Label::textColourId, juce::Colour(tr.colour));
+    if (!name_.hasKeyboardFocus(true)) name_.setText(util::utf8(tr.name), false);
+    channel_.setSelectedId(tr.midiChannel, juce::dontSendNotification);
+    if (!vol_.isMouseButtonDown()) { vol_.setValue(tr.volume, juce::dontSendNotification); vol_.updateText(); }
+    if (!pan_.isMouseButtonDown()) { pan_.setValue(tr.pan, juce::dontSendNotification); pan_.updateText(); }
+    hold_.setToggleState(tr.hold, juce::dontSendNotification);
+    ownOut_.setToggleState(tr.ownOutput, juce::dontSendNotification);
+
+    defaultInst_.clear(juce::dontSendNotification);
+    target_box_.clear(juce::dontSendNotification);
+    defaultInst_.addItem("TRACK SOUND", 1);
+    target_box_.addItem("TRACK SOUND", 1);
+    for (int i = 0; i < mt::kBankSlots; ++i) {
+        const auto label = "SLOT " + juce::String(i + 1).paddedLeft('0', 2) + "  " + slotNames[size_t(i)];
+        defaultInst_.addItem(label, i + 2);
+        target_box_.addItem(label, i + 2);
+    }
+    defaultInst_.setSelectedId(tr.defaultInst >= 1 ? tr.defaultInst + 1 : 1, juce::dontSendNotification);
+    target_box_.setSelectedId(target_ >= 0 ? target_ + 2 : 1, juce::dontSendNotification);
+
+    int eid = 1000;
+    for (size_t i = 0; i < util::engineChoices().size(); ++i)
+        if (sound_.valid() && util::engineChoices()[i].kind == (sound_.isSample() ? std::string("sample") : sound_.engine)) eid = int(i) + 1;
+    engine_.setSelectedId(eid, juce::dontSendNotification);
+
+    const auto* bank = mt::presetBank(sound_.engine);
+    preset_.setVisible(bank != nullptr);
+    prev_.setVisible(bank != nullptr);
+    next_.setVisible(bank != nullptr);
+    loadSample_.setVisible(sound_.isSample());
+    if (bank)
+        preset_.setButtonText(sound_.preset >= 0 && sound_.preset < bank->count
+                                  ? juce::String(sound_.preset + 1).paddedLeft('0', 3) + " " + util::utf8(bank->names[sound_.preset])
+                                  : juce::String("CUSTOM PATCH"));
+    if (sound_.isSample())
+        loadSample_.setButtonText(sound_.sample ? "SAMPLE: " + util::utf8(sound_.name).toUpperCase() : juce::String("LOAD SAMPLE..."));
+
+    rebuildParams();
+    resized();
+    repaint();
+}
+
+void SoundPanel::rebuildParams() {
+    const auto* spec = sound_.isSynthEngine() ? syn::engine(sound_.engine) : nullptr;
+    const std::string key = std::to_string(track_) + ":" + std::to_string(target_) + ":" + (spec ? spec->kind : std::string("-"));
+    const auto values = spec ? mt::patchOf(*spec, sound_) : syn::Patch{};
+    if (key != shownKey_) {
+        shownKey_ = key;
+        params_->setSize(juce::jmax(100, viewport_.getMaximumVisibleWidth()), 10);
+        params_->build(spec, values);
+    } else if (spec) {
+        params_->setValues(values);
+    }
+}
+
+void SoundPanel::showPresetMenu() {
+    const auto* b = mt::presetBank(sound_.engine);
+    if (!b) return;
+    juce::PopupMenu menu;
+    std::vector<std::pair<juce::String, juce::PopupMenu>> groups;
+    for (int i = 0; i < b->count; ++i) {
+        const juce::String g = util::utf8(b->groups[i]).toUpperCase();
+        auto it = std::find_if(groups.begin(), groups.end(), [&](auto& x) { return x.first == g; });
+        if (it == groups.end()) { groups.emplace_back(g, juce::PopupMenu()); it = groups.end() - 1; }
+        it->second.addItem(i + 1, juce::String(i + 1).paddedLeft('0', 3) + " " + util::utf8(b->names[i]), true, i == sound_.preset);
+    }
+    if (groups.size() == 1) menu = groups[0].second;
+    else for (auto& [g, m] : groups) menu.addSubMenu(g.isEmpty() ? juce::String("PRESETS") : g, m);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&preset_), [this](int r) {
+        if (r > 0) editSound([r](mt::Sound& s) { util::applyPreset(s, r - 1); });
+    });
+}
+
+void SoundPanel::stepPreset(int d) {
+    const auto* b = mt::presetBank(sound_.engine);
+    if (!b || b->count == 0) return;
+    const int i = ((juce::jmax(0, sound_.preset) + d) % b->count + b->count) % b->count;
+    editSound([i](mt::Sound& s) { util::applyPreset(s, i); });
+}
+
+void SoundPanel::loadSample() {
+    chooser_ = std::make_unique<juce::FileChooser>("Load a sample", juce::File(), "*.wav;*.aif;*.aiff;*.flac;*.ogg");
+    chooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this](const juce::FileChooser& fc) {
+        const auto f = fc.getResult();
+        if (!f.existsAsFile()) return;
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+        if (!r) { if (onStatus) onStatus("Can't read " + f.getFileName()); return; }
+        const auto len = int(juce::jmin<juce::int64>(r->lengthInSamples, juce::int64(r->sampleRate * 60)));
+        juce::AudioBuffer<float> b(int(juce::jmin(2u, r->numChannels)), juce::jmax(1, len));
+        r->read(&b, 0, len, 0, true, b.getNumChannels() > 1);
+        auto sd = std::make_shared<mt::SampleData>();
+        sd->rate = r->sampleRate;
+        for (int c = 0; c < b.getNumChannels(); ++c) sd->ch.emplace_back(b.getReadPointer(c), b.getReadPointer(c) + len);
+        const auto name = f.getFileNameWithoutExtension().toUpperCase().toStdString();
+        editSound([&](mt::Sound& s) {
+            s = mt::Sound{};
+            s.engine = "sample";
+            s.name = name;
+            s.sample = sd;
+            s.rootFreq = 261.6255653005986;  // plays at its own pitch on C-4, as the app
+        });
+        if (onStatus) onStatus("Loaded " + f.getFileName() + " (plays at its own pitch on C-4)");
+    });
+}
+
+void SoundPanel::paint(juce::Graphics& g) {
+    g.fillAll(theme::panel);
+    g.setColour(theme::line);
+    g.fillRect(0, 0, 1, getHeight());
+    g.fillRect(8, soundLabel_.getY() - 6, getWidth() - 16, 1);
+}
+
+void SoundPanel::resized() {
+    auto r = getLocalBounds().reduced(10, 8);
+    auto row = [&](int h) { auto x = r.removeFromTop(h); r.removeFromTop(4); return x; };
+    {
+        auto a = row(24);
+        title_.setBounds(a.removeFromLeft(90));
+        name_.setBounds(a);
+    }
+    auto labelled = [&](juce::Label& l, juce::Component& c) {
+        auto a = row(22);
+        l.setBounds(a.removeFromLeft(64));
+        c.setBounds(a);
+    };
+    labelled(chLabel_, channel_);
+    labelled(volLabel_, vol_);
+    labelled(panLabel_, pan_);
+    {
+        auto a = row(22);
+        hold_.setBounds(a.removeFromLeft(a.getWidth() / 2));
+        ownOut_.setBounds(a);
+    }
+    labelled(defLabel_, defaultInst_);
+    r.removeFromTop(10);
+    soundLabel_.setBounds(row(16));
+    target_box_.setBounds(row(22));
+    labelled(engineLabel_, engine_);
+    if (preset_.isVisible()) {
+        auto a = row(24);
+        prev_.setBounds(a.removeFromLeft(26));
+        next_.setBounds(a.removeFromRight(26));
+        preset_.setBounds(a.reduced(3, 0));
+    }
+    if (loadSample_.isVisible()) loadSample_.setBounds(row(24));
+    r.removeFromTop(4);
+    viewport_.setBounds(r);
+    params_->setSize(juce::jmax(100, viewport_.getMaximumVisibleWidth()), params_->getHeight());
+}
