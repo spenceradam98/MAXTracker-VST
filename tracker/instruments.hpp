@@ -30,6 +30,8 @@ public:
     virtual void setModWheel(double) {}
     /// A MIDI CC (the engine's reserved automation CCs move their parameter). Audio thread.
     virtual void controller(int, int) {}
+    /// Moves one parameter of the sound (automation lanes, host automation, FL / RS), x = 0..1. Any thread.
+    virtual bool setParamNorm(const std::string&, double) { return false; }
     /// Apply a sound's settings without rebuilding (same engine / sample). Any thread.
     virtual void setSound(const Sound&) {}
     /// What this instrument plays (engine kind, or the sample's identity): a rebuild is needed when it changes.
@@ -56,6 +58,7 @@ public:
     void setModWheel(double x) override { engine_->setModWheel(x); }
     void controller(int cc, int v) override;
     void setSound(const Sound& s) override;
+    bool setParamNorm(const std::string& id, double x) override;
     std::string identity() const override { return "engine:" + engine_->spec().kind; }
     maxdesk::synth::Engine& engine() { return *engine_; }
 

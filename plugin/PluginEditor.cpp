@@ -101,7 +101,8 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
         prm->setValueNotifyingHost(prm->get() ? 0.f : 1.f);
         toggle(songMode_, prm->get());
     };
-    rec_.setTooltip("Record: notes played on the MIDI input are written into the pattern at the cursor track");
+    rec_.setTooltip("Record: notes played on the MIDI input are written into the pattern at the cursor track, and moving a knob of "
+                    "the track's sound writes it into an automation lane (one is added for the knob if needed)");
     rec_.onClick = [this, toggle] { proc_.recordArmed.store(!proc_.recordArmed.load()); toggle(rec_, proc_.recordArmed.load()); };
     panic_.setTooltip("All notes off");
     panic_.onClick = [this] { proc_.panic(); setStatus("All notes off"); };
@@ -185,6 +186,7 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
         panel_.setTrack(grid_.cursorTrack());
     };
     panel_.onStatus = [this](const juce::String& s) { setStatus(s); };
+    panel_.onRecordAutomation = [this](int t, int lane, int v) { grid_.recordAutomation(t, lane, v); };
     addAndMakeVisible(grid_);
     addAndMakeVisible(panel_);
 

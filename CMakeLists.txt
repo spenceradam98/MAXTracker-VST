@@ -20,7 +20,7 @@ if(APPLE OR CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
   endif()
 endif()
 
-project(MaxTrackerVST VERSION 1.0.0 LANGUAGES C CXX)
+project(MaxTrackerVST VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,6 +63,9 @@ add_executable(max_tracker_tests tests/tracker_tests.cpp)
 target_link_libraries(max_tracker_tests PRIVATE max_tracker)
 enable_testing()
 add_test(NAME tracker COMMAND max_tracker_tests)
+add_executable(max_patch_stress tests/patch_stress.cpp)
+target_link_libraries(max_patch_stress PRIVATE max_tracker)
+add_test(NAME patch_stress COMMAND max_patch_stress)
 
 if(NOT MAX_BUILD_PLUGIN)
   return()

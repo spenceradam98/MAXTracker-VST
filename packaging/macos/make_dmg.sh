@@ -5,10 +5,11 @@
 #   MAX Tracker.app        in /Applications                       (the tracker on its own, no DAW needed)
 # plus a read-me and an uninstaller.        packaging/macos/make_dmg.sh [version]   (from the repository root)
 set -euo pipefail
-VERSION="${1:-1.0.0}"
-[[ "$VERSION" =~ ^[0-9] ]] || VERSION="1.0.0"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
+VERSION="${1:-}"
+# not a version (a branch name, or nothing): the one in CMakeLists.txt
+[[ "$VERSION" =~ ^[0-9] ]] || VERSION="$(sed -nE 's/^project\(MaxTrackerVST VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
 ART="build/MAXTracker_artefacts/Release"
 VST3="$ART/VST3/MAX Tracker.vst3"
 AU="$ART/AU/MAX Tracker.component"

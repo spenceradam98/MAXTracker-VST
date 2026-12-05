@@ -40,6 +40,41 @@ the side panel: one of the 36 MAX engines with all its presets (the Tracker Mini
 a basic voice, or a sample (LOAD SAMPLE). A track can also play the 48-slot **Instrument Bank** through the INS lane,
 like the app. **OWN OUTPUT** sends a track to its own output pair (Track 1-16) for separate Reaper mixer channels.
 
+## User patches
+**SAVE** (next to the preset arrows) stores the sound you're editing as a user patch for that synth. Open the preset
+menu: your user patches come first, then the factory presets, which are built into the plugin and never change.
+The same menu deletes a user patch (to the trash) or shows the folder. One `.json` file per patch:
+- macOS: `~/Library/Application Support/MAX Tracker/Patches/<engine>/`
+- Windows: `%APPDATA%\MAX Tracker\Patches\<engine>\`
+
+## Automation lanes
+Each track can have up to 8 **automation lanes** (A1-A8, purple, after FX2). Each one drives one knob of the track's
+sound (the sound it PLAYS): add one with the **+** at the end of the track's lane-name row, the **+A** button next to
+a knob in the side panel, or the track header's right-click menu. Type values 000-127 into the lane (they sweep the
+knob's whole range), or arm **REC** and move the knob: the values are written into the lane on the playing row (or the
+cursor row when stopped), and a lane is added for the knob if it has none.
+
+Every lane is also a **Reaper parameter**, named after what it drives (`T01 A1 CUTOFF`, `T03 A2 RESONANCE`...), so
+you can draw or record Reaper automation for it, and use Reaper's own MIDI learn / parameter modulation on it. With
+the track's automation mode on Write / Touch / Latch, moving a knob that has a lane records Reaper automation.
+In MIDI OUT mode a lane's values also go out as the parameter's MIDI CC (when the engine has one).
+
+## Selecting, copying and pasting
+- Click a **track's name** to select the whole track (Shift+click: a range of tracks); click a **lane name** (NOTE, VOL,
+  FX1, A1...) to select that lane for the whole pattern. Then Cmd/Ctrl + C, X, V, Delete as usual.
+- A single copied lane pastes into the cursor's lane when it holds the same kind of value: FX1 into FX2, A1 into A3,
+  VOL into an automation lane.
+- Right-click a track header: copy / cut / paste / clear the track, **copy / paste the track's sound + settings**
+  onto another track, add or remove automation lanes. Right-click a lane name: copy / cut / paste / clear /
+  interpolate that lane, or point an automation lane at another parameter.
+- **Cmd/Ctrl + I** interpolates the selected lanes from their first value to their last (ramps).
+
+## FX lanes say what they do
+The FX1 / FX2 lane names show the command on the cursor's row by name (RETRIG, SHIFT, FILTER...), hovering a command
+cell explains it, and the status bar describes it when the cursor lands on it. Right-click an FX cell to pick a
+command from the list. Commands the plugin plays: **PR, SD, RT, GL, FL** (filter cutoff) and **RS** (resonance);
+the app's others are dimmed and kept for the web app.
+
 ## Opening MAX Tracker projects
 **OPEN** reads a project saved by the MAX Tracker web app (File > Save, `.json`, samples embedded); **SAVE** writes the
 same format back, so it opens in the app. The song is also saved inside your Reaper project automatically.
@@ -47,11 +82,13 @@ same format back, so it opens in the app. The song is also saved inside your Rea
 What carries over: patterns and their lengths, the song order, tempo, play mode, track names / colours / level / pan /
 mute / solo / MIDI channel, every synth slot and synth track (engine + patch), sample slots and sample tracks
 (embedded audio, region, Slice → Key Map), and these lanes: NOTE (chords too), INS, VOL, PR, CC1/CC2, FX1/FX2, RD-9 drum
-lanes. These FX commands act: **PR** (probability), **SD** (micro shift), **RT** (retrigger), **GL** (slide).
+lanes, and the macro lanes 1-32 (they become automation lanes on the same parameters, up to 8 per track).
+These FX commands act: **PR** (probability), **SD** (micro shift), **RT** (retrigger), **GL** (slide), **FL** / **RS**
+(cutoff / resonance).
 The app's other settings ride along untouched and are written back on SAVE.
 
-Not in the plugin (yet): the app's performance FX commands (filter, bit crush, stutter...), master / send FX, macro and
-break lanes, the RHYTHM generator, VST-bridge slots, DJ decks and stems. Those steps still play their notes.
+Not in the plugin (yet): the app's other performance FX commands (bit crush, stutter...), master / send FX, break
+lanes, the RHYTHM generator, VST-bridge slots, DJ decks and stems. Those steps still play their notes.
 
 ## Keys in the pattern editor
 | | |
@@ -59,10 +96,12 @@ break lanes, the RHYTHM generator, VST-bridge slots, DJ decks and stems. Those s
 | `Z S X D C V G B H N J M` / `Q 2 W 3 E R 5 T 6 Y 7 U` (+ `I 9 O 0 P`) | notes (the app's layout); `1` or `` ` `` = OFF |
 | `[` `]` | octave down / up |
 | digits | INS / VOL / FX values; letters in FX columns = the 2-letter command |
-| arrows, PgUp / PgDn, Home / End, TAB / Shift+TAB | move; Shift+arrows select |
+| arrows, PgUp / PgDn, Home / End, TAB / Shift+TAB | move; Shift+arrows select (by lane) |
 | Delete / Backspace | clear the field (Shift: the whole step) |
 | Insert / Shift+Insert | push the track's steps down / pull them up |
-| Ctrl/Cmd + C X V A Z Y | copy, cut, paste, select all, undo, redo |
+| Ctrl/Cmd + C X V Z Y | copy, cut, paste, undo, redo |
+| Ctrl/Cmd + A | select the track (again: every track); Ctrl/Cmd + L selects the cursor's lane |
+| Ctrl/Cmd + I | interpolate the selection |
 | Ctrl/Cmd + Up / Down | transpose ±1 (Shift: ±12) |
 | SPACE | play / stop (own clock) |
 
@@ -100,6 +139,10 @@ JUCE 8.0.4 is fetched on the first configure (or pass `-DJUCE_DIR=`).
   `editor_shot`, and `make_app_project.mjs` (builds `tests/data/app_project.json` with the web app's own code).
 
 ## How it was checked
-On Linux: `tracker_tests` 238 / 238 and `host_check` 23 / 23 pass; every 10th preset of all 36 engines renders with no
+`patch_stress` switches through all 5,257 factory presets of every engine while notes sound (plus every knob at both
+ends), built with AddressSanitizer / UBSan: no memory errors. (Version 1.0 could crash here: RESON-X and SPEC-DRIVE
+overran their voice buffers when a patch with a different number of modes arrived mid-note.)
+On Linux: `tracker_tests` 262 / 262 and `host_check` 29 / 29 pass (including automating `T01 A1 CUTOFF` from the
+host and from a pattern lane, and the lane's CC in MIDI OUT mode); every 10th preset of all 36 engines renders with no
 silence or NaN. The macOS and Windows builds run the same tests in CI (the Intel slice through Rosetta). Not tested:
 inside Reaper itself, and by ear.

@@ -79,6 +79,14 @@ void EngineInstrument::prepare(double sr) {
     broken_ = false;
 }
 
+bool EngineInstrument::setParamNorm(const std::string& id, double x) {
+    const auto& sp = engine_->spec();
+    const int i = sp.index(id);
+    if (i < 0 || !(x >= 0.0 && x <= 1.0)) return false;
+    engine_->setParam(i, syn::fromNorm(sp.params[size_t(i)], x));
+    return true;
+}
+
 void EngineInstrument::controller(int cc, int v) {
     if (cc == 1) { engine_->setModWheel(v / 127.0); return; }
     if (cc < 0 || cc > 127) return;

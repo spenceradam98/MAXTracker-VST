@@ -130,6 +130,25 @@ void Sequencer::fireStep(const Song& s, long long abs) {
         if (!sp) continue;
         const Step& x = *sp;
         const Track& tr = s.tracks[size_t(t)];
+        // automation lanes and the FL / RS commands: queued before the step's notes so a note on the same step
+        // starts with the new value
+        auto param = [&](int which, int slot, int val) {
+            SeqEvent e;
+            e.type = SeqEvent::Param;
+            e.track = t;
+            e.slot = slot;
+            e.note = which;
+            e.velocity = std::max(0, std::min(127, val));
+            queue(t0, e);
+        };
+        for (int k = 0; k < kAutoLanes && k < int(tr.autoParams.size()); ++k)
+            if (x.au[size_t(k)] >= 0 && !tr.autoParams[size_t(k)].empty()) param(k, s.trackSlot(t), x.au[size_t(k)]);
+        {
+            const int ins = x.inst >= 1 ? x.inst : tr.defaultInst;
+            const int slot = ins >= 1 && ins <= kBankSlots ? ins - 1 : -1;
+            if (const int fl = x.fx("FL"); fl >= 0) param(SeqEvent::kParamCutoff, slot, fl);
+            if (const int rs = x.fx("RS"); rs >= 0) param(SeqEvent::kParamReso, slot, rs);
+        }
         if (x.note == kNoteOff) {
             releaseTrack(t, t0);
             continue;

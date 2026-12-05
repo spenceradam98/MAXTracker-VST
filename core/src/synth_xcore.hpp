@@ -282,6 +282,8 @@ struct Voice {
     double vel = 1, age = 0, born = 0, hz = 440, gMul = 1, kill = 0, dc1 = 0, dc2 = 0, pEnv = 1, pf = 1, lfoAmt = 0;
     bool held = true, dead = false, needCtl = true, released = false;
     int n = 0;
+    int initAlgo = -1;    // the algorithm and size the voice's buffers were set up for: a patch change mid-note that
+    size_t initSize = 0;  // changes either sets them up again (else the resonator / partial loops overrun them)
     XEnv amp, flt, tim, tim2;
     Svf f;
     double sTim = 0; bool hasMorph = false, hasVx = false, hasVy = false; double sMorph = 0, sVx = 0, sVy = 0;
@@ -349,6 +351,7 @@ public:
             for (size_t vi = 0; vi < voices_.size(); ++vi) {
                 Voice& vc = voices_[vi];
                 if (vc.dead) continue;
+                if (vc.initAlgo != v.algo || vc.initSize != algoSize()) { init(vc); vc.needCtl = true; }
                 const double a = envTick(vc.amp, ampC_);
                 const double fe = envTick(vc.flt, fltC_);
                 envTick(vc.tim, timC_); envTick(vc.tim2, tim2C_);
@@ -472,10 +475,13 @@ private:
         vc.hasVx = st && st->hasVx; vc.sVx = vc.hasVx ? st->vx : 0;
         vc.hasVy = st && st->hasVy; vc.sVy = vc.hasVy ? st->vy : 0;
     }
+    size_t algoSize() const { return v_.algo == 0 ? v_.rx.ratios.size() : v_.algo == 1 ? size_t(std::max(0, v_.sd.P)) : 0; }
     void init(Voice& vc) {
         if (v_.algo == 0) rxInit(vc);
         else if (v_.algo == 1) sdInit(vc);
         else twInit(vc);
+        vc.initAlgo = v_.algo;
+        vc.initSize = algoSize();
     }
 
     // ---- RESON-X ----------------------------------------------------------------------------------------------------

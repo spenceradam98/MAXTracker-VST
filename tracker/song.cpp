@@ -112,6 +112,10 @@ Step stepFromJson(const J& j) {
         const int v = num(j, kDrumVoiceTable[d].lane, 0);
         s.drums[size_t(d)] = uint8_t(clampi(v, 0, 127));
     }
+    // the plugin's automation lanes (the app's macro lanes are mapped onto them in songFromJson)
+    if (auto a = j.find("auto"); a != j.end() && a->is_array())
+        for (int k = 0; k < kAutoLanes && k < int(a->size()); ++k)
+            if ((*a)[size_t(k)].is_number()) s.au[size_t(k)] = int16_t(clampi((*a)[size_t(k)].get<int>(), 0, 127));
     return s;
 }
 
@@ -139,6 +143,11 @@ J stepToJson(const Step& s) {
     }
     for (int d = 0; d < kDrumVoices; ++d)
         if (s.drums[size_t(d)]) j[kDrumVoiceTable[d].lane] = int(s.drums[size_t(d)]);
+    if (std::any_of(s.au.begin(), s.au.end(), [](int16_t v) { return v >= 0; })) {
+        J a = J::array();
+        for (auto v : s.au) { if (v < 0) a.push_back(nullptr); else a.push_back(v); }
+        j["auto"] = a;
+    }
     return j;
 }
 
@@ -220,7 +229,7 @@ J slotToJson(const Sound& snd) {
 // ---- Step ----------------------------------------------------------------------------------------------------------
 bool Step::empty() const {
     return note == kNoteEmpty && inst < 0 && vol < 0 && pr < 0 && cc1 < 0 && ccv1 < 0 && cc2 < 0 && ccv2 < 0 && !fx1[0] &&
-           !fx2[0] && fv1 < 0 && fv2 < 0 && !hasDrums();
+           !fx2[0] && fv1 < 0 && fv2 < 0 && !hasDrums() && std::all_of(au.begin(), au.end(), [](int16_t v) { return v < 0; });
 }
 bool Step::hasDrums() const {
     for (auto d : drums)
@@ -319,6 +328,76 @@ void Song::clampOrder() {
     currentPattern = clampi(currentPattern, 0, std::max(0, int(patterns.size()) - 1));
 }
 
+int Song::trackSlot(int t) const {
+    if (t < 0 || t >= int(tracks.size())) return -1;
+    const int di = tracks[size_t(t)].defaultInst;
+    return di >= 1 && di <= kBankSlots ? di - 1 : -1;
+}
+
+const Sound& Song::trackSound(int t) const {
+    static const Sound none;
+    if (t < 0 || t >= int(tracks.size())) return none;
+    const int slot = trackSlot(t);
+    return slot >= 0 ? bank[size_t(slot)] : tracks[size_t(t)].own;
+}
+
+int Song::addAutoLane(int t, const std::string& paramId) {
+    if (t < 0 || t >= int(tracks.size()) || paramId.empty()) return -1;
+    auto& ap = tracks[size_t(t)].autoParams;
+    for (size_t k = 0; k < ap.size(); ++k)
+        if (ap[k] == paramId) return int(k);
+    for (size_t k = 0; k < ap.size(); ++k)  // an unbound lane is reused
+        if (ap[k].empty()) { ap[k] = paramId; return int(k); }
+    if (int(ap.size()) >= kAutoLanes) return -1;
+    ap.push_back(paramId);
+    return int(ap.size()) - 1;
+}
+
+void Song::removeAutoLane(int t, int k) {
+    if (t < 0 || t >= int(tracks.size())) return;
+    auto& ap = tracks[size_t(t)].autoParams;
+    if (k < 0 || k >= int(ap.size())) return;
+    ap.erase(ap.begin() + k);
+    for (auto& p : patterns) {
+        if (t >= int(p.tracks.size())) continue;
+        for (auto& st : p.tracks[size_t(t)]) {
+            for (int i = k; i + 1 < kAutoLanes; ++i) st.au[size_t(i)] = st.au[size_t(i + 1)];
+            st.au[size_t(kAutoLanes - 1)] = -1;
+        }
+    }
+}
+
+namespace {
+struct AppLanes { const char* engine; const char* params[kAppMacroLanes]; };
+const AppLanes kAppLanes[] = {
+#include "app_lanes.inc"
+};
+}  // namespace
+
+const std::string& appMacroParam(const std::string& engine, int lane) {
+    static const std::string empty;
+    static const auto table = [] {
+        std::vector<std::pair<std::string, std::array<std::string, kAppMacroLanes>>> t;
+        for (const auto& e : kAppLanes) {
+            std::array<std::string, kAppMacroLanes> a;
+            for (int i = 0; i < kAppMacroLanes; ++i) a[size_t(i)] = e.params[i];
+            t.emplace_back(e.engine, a);
+        }
+        return t;
+    }();
+    if (lane < 0 || lane >= kAppMacroLanes) return empty;
+    for (const auto& e : table)
+        if (e.first == engine) return e.second[size_t(lane)];
+    return empty;
+}
+
+int appMacroLane(const std::string& engine, const std::string& param) {
+    if (param.empty()) return -1;
+    for (int i = 0; i < kAppMacroLanes; ++i)
+        if (appMacroParam(engine, i) == param) return i;
+    return -1;
+}
+
 const Sound* Song::soundFor(int t, const Step& s, int* slotOut) const {
     if (slotOut) *slotOut = -1;
     if (t < 0 || t >= int(tracks.size())) return nullptr;
@@ -387,6 +466,7 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
     if (trackCount > kMaxTracks && warn) warn->push_back("Only the first 16 tracks are kept");
     trackCount = clampi(trackCount, 1, kMaxTracks);
     const J tracksJ = j.contains("tracks") && j["tracks"].is_array() ? j["tracks"] : J::array();
+    std::vector<bool> pluginLanes(size_t(trackCount), false);  // the track has the plugin's own lane list
     for (int i = 0; i < trackCount; ++i) {
         s.addTrack();
         auto& tr = s.tracks.back();
@@ -407,6 +487,11 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
             tr.ownOutput = flag(*pl, "ownOutput");
             const int pc = num(*pl, "midiChannel", 0);
             if (pc >= 1 && pc <= 16) tr.midiChannel = pc;
+            if (auto al = pl->find("autoLanes"); al != pl->end() && al->is_array()) {
+                pluginLanes[size_t(i)] = true;
+                for (const auto& a : *al)
+                    if (int(tr.autoParams.size()) < kAutoLanes) tr.autoParams.push_back(a.is_string() ? a.get<std::string>() : std::string());
+            }
         }
         // own sound
         Sound own;
@@ -474,6 +559,34 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
             for (int i = 0; i < kBankSlots && i < int(bp->size()); ++i)
                 if ((*bp)[size_t(i)].is_number()) s.bank[size_t(i)].preset = (*bp)[size_t(i)].get<int>();
 
+    // the app's macro lanes (macro1..macro32) → automation lanes on the parameters they drive in the app
+    for (int t = 0; t < trackCount; ++t) {
+        if (pluginLanes[size_t(t)]) continue;
+        const auto& engine = s.trackSound(t).engine;
+        const auto* spec = maxdesk::synth::engine(engine);
+        bool dropped = false;
+        for (size_t pi = 0; pi < s.patterns.size(); ++pi) {
+            const auto& pj = (*pats)[pi];
+            if (!pj.is_object() || !pj.contains("tracks") || !pj["tracks"].is_array() || t >= int(pj["tracks"].size())) continue;
+            const auto& steps = pj["tracks"][size_t(t)];
+            if (!steps.is_array()) continue;
+            for (int k = 0; k < s.patterns[pi].length && k < int(steps.size()); ++k) {
+                const auto& sj = steps[size_t(k)];
+                if (!sj.is_object()) continue;
+                for (int m = 0; m < kAppMacroLanes; ++m) {
+                    const int v = num(sj, ("macro" + std::to_string(m + 1)).c_str());
+                    if (v < 0) continue;
+                    const auto& param = appMacroParam(engine, m);
+                    const int lane = spec && !param.empty() && spec->index(param) >= 0 ? s.addAutoLane(t, param) : -1;
+                    if (lane < 0) { dropped = true; continue; }
+                    s.patterns[pi].at(t, k).au[size_t(lane)] = int16_t(clampi(v, 0, 127));
+                }
+            }
+        }
+        if (dropped && warn)
+            warn->push_back("Track " + std::to_string(t + 1) + ": some macro lane automation has no parameter here (or more than 8 lanes) and was left out");
+    }
+
     for (const char* k : {"format", "version", "savedAt", "bpm", "playMode", "masterVolume", "patterns", "song", "bank", "tracks", "plugin"})
         s.extra.erase(k);
     return s;
@@ -494,9 +607,20 @@ J songToJson(const Song& s) {
         J pj;
         if (!p.name.empty()) pj["name"] = p.name;
         J tl = J::array();
-        for (const auto& t : p.tracks) {
+        for (size_t ti = 0; ti < p.tracks.size(); ++ti) {
             J steps = J::array();
-            for (const auto& st : t) steps.push_back(stepToJson(st));
+            const int t = int(ti);
+            const auto* tr = t < s.trackCount() ? &s.tracks[ti] : nullptr;
+            const auto& engine = s.trackSound(t).engine;
+            for (const auto& st : p.tracks[ti]) {
+                steps.push_back(stepToJson(st));
+                // the same values on the app's macro lanes, where the app has a lane for the parameter
+                if (tr)
+                    for (size_t k = 0; k < tr->autoParams.size() && k < size_t(kAutoLanes); ++k)
+                        if (st.au[k] >= 0)
+                            if (const int m = appMacroLane(engine, tr->autoParams[k]); m >= 0)
+                                steps.back()["macro" + std::to_string(m + 1)] = int(st.au[k]);
+            }
             tl.push_back(steps);
         }
         pj["tracks"] = tl;
@@ -535,7 +659,8 @@ J songToJson(const Song& s) {
         }
         if (!tj.contains("instMode")) tj["instMode"] = "inst";
         if (!tj.contains("midiChannel")) tj["midiChannel"] = 0;
-        tj["plugin"] = {{"midiChannel", t.midiChannel}, {"hold", t.hold}, {"ownOutput", t.ownOutput}, {"preset", t.own.preset}};
+        tj["plugin"] = {{"midiChannel", t.midiChannel}, {"hold", t.hold}, {"ownOutput", t.ownOutput}, {"preset", t.own.preset},
+                        {"autoLanes", t.autoParams}};
         tracks.push_back(tj);
     }
     j["tracks"] = tracks;

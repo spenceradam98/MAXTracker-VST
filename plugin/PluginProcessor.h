@@ -49,6 +49,17 @@ public:
     /// Notes played in on the MIDI input while recording is armed (the editor writes them at the cursor).
     bool popRecordedNote(int& note, int& velocity);
 
+    // ---- automation lanes as host parameters: "T01 A1 CUTOFF" ... (16 tracks x 8 lanes) ----
+    static constexpr int kHostAutoParams = mt::kMaxTracks * mt::kAutoLanes;
+    /// A knob of track t's sound moved in the editor: if a lane of t drives `paramId`, its host parameter follows
+    /// (phase 0 = grab, 1 = move, 2 = release), so the host can record automation.
+    void touchAutoParam(int track, const std::string& paramId, double norm, int phase);
+    /// Adds (or finds) track t's lane for `paramId`; its host parameter starts at the sound's value. -1 when full.
+    int addAutoLane(int track, const std::string& paramId);
+    /// Sets lane (t, k)'s host parameter quietly to `norm` (a lane was just bound).
+    void syncAutoParam(int track, int lane, double norm);
+    juce::String autoParamName(int index) const;
+
     juce::AudioParameterChoice* modeParam() const { return modeParam_; }
     juce::AudioParameterBool* followParam() const { return followParam_; }
     juce::AudioParameterBool* songModeParam() const { return songModeParam_; }
@@ -86,8 +97,12 @@ private:
     void render(int from, int to, juce::AudioBuffer<float>& buffer);
     void applyEvent(const mt::SeqEvent& e, bool sound, bool midi, juce::MidiBuffer& out);
     void liveMidi(const juce::MidiMessage& m, bool sound);
+    void applyParam(int track, int slot, const std::string& id, int value7, double norm, bool sound, bool midi, int offset, juce::MidiBuffer& out);
+    void updateAutoNames();  // message thread: the host parameters take their lanes' names
+    class AutoParam;
 
     mutable juce::SpinLock lock_;
+    juce::CriticalSection buildLock_;  // one rack build at a time (editor edits, host prepareToPlay, state restore)
     std::unique_ptr<mt::Song> song_;
     std::unique_ptr<mt::Rack> rack_;
     mt::Sequencer seq_;
@@ -100,6 +115,10 @@ private:
     juce::AudioParameterInt* patternParam_ = nullptr;
     juce::AudioParameterFloat* masterParam_ = nullptr;
     juce::AudioParameterBool* thruParam_ = nullptr;
+    std::array<juce::AudioParameterFloat*, kHostAutoParams> autoParams_{};
+    std::array<float, kHostAutoParams> autoLast_{};
+    juce::StringArray autoNames_;
+    mutable juce::CriticalSection namesLock_;
 
     double sr_ = 48000;
     int block_ = 512;

@@ -4,7 +4,7 @@
 //   * VOL is the note's level (MIDI velocity = VOL, 96 when empty; the engines get VOL / 255 like the app),
 //   * PR (probability lane), and the FX commands PR, SD (micro shift), RT (retrigger) and GL (slide) act,
 //   * chords play every note of their voicing, RD-9 drum lanes play each voice,
-//   * CC1 / CC2 lanes send their controller,
+//   * CC1 / CC2 lanes send their controller, automation lanes and the FL / RS commands move a sound parameter,
 //   * OFF ends the track's notes.
 // No allocation on the audio thread once reserve() has run.
 #pragma once
@@ -18,7 +18,9 @@
 namespace mt {
 
 struct SeqEvent {
-    enum Type : uint8_t { NoteOn, NoteOff, Controller } type = NoteOn;
+    enum Type : uint8_t { NoteOn, NoteOff, Controller, Param } type = NoteOn;
+    // Param: `note` = the automation lane (0..7) or kParamCutoff / kParamReso (the FL / RS commands), `velocity` = 0..127
+    static constexpr int kParamCutoff = 100, kParamReso = 101;
     int track = 0;
     int slot = -1;        // bank slot 0..47 the note plays, -1 = the track's own sound
     int note = 60;        // or the CC number

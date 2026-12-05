@@ -33,6 +33,22 @@ inline void panGains(float pan, float& ll, float& rl, float& lr, float& rr) {
 
 }  // namespace
 
+// A host parameter for one automation lane; its name follows the parameter the lane drives.
+class MaxTrackerProcessor::AutoParam : public juce::AudioParameterFloat {
+public:
+    AutoParam(MaxTrackerProcessor& p, int index)
+        : juce::AudioParameterFloat(juce::ParameterID{"auto_t" + juce::String(index / mt::kAutoLanes + 1).paddedLeft('0', 2) + "_a" +
+                                                          juce::String(index % mt::kAutoLanes + 1), 2},
+                                    "T" + juce::String(index / mt::kAutoLanes + 1).paddedLeft('0', 2) + " A" + juce::String(index % mt::kAutoLanes + 1),
+                                    juce::NormalisableRange<float>(0.f, 1.f), 0.5f),
+          proc_(p), index_(index) {}
+    juce::String getName(int maxLen) const override { return proc_.autoParamName(index_).substring(0, maxLen); }
+
+private:
+    MaxTrackerProcessor& proc_;
+    int index_;
+};
+
 MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
     maxdesk::synth::warmTables();
     addParameter(modeParam_ = new juce::AudioParameterChoice(juce::ParameterID{"mode", 1}, "MODE",
@@ -44,9 +60,15 @@ MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
                                                               juce::NormalisableRange<float>(-48.f, 12.f, 0.1f), 0.f,
                                                               juce::AudioParameterFloatAttributes().withLabel("dB")));
     addParameter(thruParam_ = new juce::AudioParameterBool(juce::ParameterID{"midiThru", 1}, "MIDI THRU", true));
+    for (int i = 0; i < kHostAutoParams; ++i) {
+        autoNames_.add("T" + juce::String(i / mt::kAutoLanes + 1).paddedLeft('0', 2) + " A" + juce::String(i % mt::kAutoLanes + 1) + " -");
+        addParameter(autoParams_[size_t(i)] = new AutoParam(*this, i));
+        autoLast_[size_t(i)] = autoParams_[size_t(i)]->get();
+    }
 
     song_ = std::make_unique<mt::Song>(mt::Song::blank(8, 16));
     rack_ = mt::Rack::build(*song_, sr_, block_, nullptr);
+    updateAutoNames();
     events_.reserve(4096);
     previewOffs_.reserve(64);
 }
@@ -71,6 +93,7 @@ void MaxTrackerProcessor::edit(const std::function<void(mt::Song&)>& fn, bool so
     }
     ++songVersion_;
     if (rebuild) rebuildRack();
+    updateAutoNames();
 }
 
 void MaxTrackerProcessor::replaceSong(mt::Song s) {
@@ -78,8 +101,10 @@ void MaxTrackerProcessor::replaceSong(mt::Song s) {
     const int pat = s.currentPattern;
     const bool songMode = s.songMode;
     auto fresh = std::make_unique<mt::Song>(std::move(s));
-    auto rack = mt::Rack::build(*fresh, sr_, block_, nullptr);
+    std::unique_ptr<mt::Rack> rack;
     {
+        const juce::ScopedLock bl(buildLock_);
+        rack = mt::Rack::build(*fresh, sr_, block_, nullptr);
         const juce::SpinLock::ScopedLockType l(lock_);
         std::swap(song_, fresh);
         std::swap(rack_, rack);
@@ -89,9 +114,79 @@ void MaxTrackerProcessor::replaceSong(mt::Song s) {
     patternParam_->setValueNotifyingHost(patternParam_->convertTo0to1(float(pat + 1)));
     songModeParam_->setValueNotifyingHost(songMode ? 1.f : 0.f);
     ++songVersion_;
+    updateAutoNames();
+}
+
+// ---- automation lanes as host parameters -----------------------------------------------------------------------------
+juce::String MaxTrackerProcessor::autoParamName(int index) const {
+    const juce::ScopedLock l(namesLock_);
+    return autoNames_[index];
+}
+
+void MaxTrackerProcessor::updateAutoNames() {
+    juce::StringArray names;
+    read([&](const mt::Song& s) {
+        for (int i = 0; i < kHostAutoParams; ++i) {
+            const int t = i / mt::kAutoLanes, k = i % mt::kAutoLanes;
+            juce::String n = "T" + juce::String(t + 1).paddedLeft('0', 2) + " A" + juce::String(k + 1) + " ";
+            juce::String what = "-";
+            if (t < s.trackCount() && k < int(s.tracks[size_t(t)].autoParams.size())) {
+                const auto& id = s.tracks[size_t(t)].autoParams[size_t(k)];
+                const auto& snd = s.trackSound(t);
+                const auto* spec = maxdesk::synth::engine(snd.engine);
+                const int pi = spec ? spec->index(id) : -1;
+                what = pi >= 0 ? juce::String(juce::CharPointer_UTF8(spec->params[size_t(pi)].label.c_str())).toUpperCase()
+                               : juce::String(juce::CharPointer_UTF8(id.c_str())).toUpperCase();
+                if (what.isEmpty()) what = "-";
+            }
+            names.add(n + what);
+        }
+    });
+    {
+        const juce::ScopedLock l(namesLock_);
+        if (names == autoNames_) return;
+        autoNames_ = names;
+    }
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread())
+        updateHostDisplay(ChangeDetails().withParameterInfoChanged(true));
+}
+
+void MaxTrackerProcessor::touchAutoParam(int track, const std::string& paramId, double norm, int phase) {
+    int lane = -1;
+    read([&](const mt::Song& s) {
+        if (track < 0 || track >= s.trackCount()) return;
+        const auto& ap = s.tracks[size_t(track)].autoParams;
+        for (size_t k = 0; k < ap.size(); ++k)
+            if (ap[k] == paramId) { lane = int(k); break; }
+    });
+    if (lane < 0) return;
+    auto* p = autoParams_[size_t(track * mt::kAutoLanes + lane)];
+    if (phase == 0) p->beginChangeGesture();
+    p->setValueNotifyingHost(float(juce::jlimit(0.0, 1.0, norm)));
+    if (phase == 2) p->endChangeGesture();
+}
+
+int MaxTrackerProcessor::addAutoLane(int track, const std::string& paramId) {
+    int lane = -1;
+    double norm = 0.5;
+    edit([&](mt::Song& s) {
+        lane = s.addAutoLane(track, paramId);
+        if (lane < 0) return;
+        const auto& snd = s.trackSound(track);
+        if (const auto* spec = maxdesk::synth::engine(snd.engine))
+            if (const int i = spec->index(paramId); i >= 0) norm = maxdesk::synth::toNorm(spec->params[size_t(i)], mt::patchOf(*spec, snd)[size_t(i)]);
+    });
+    if (lane >= 0) syncAutoParam(track, lane, norm);
+    return lane;
+}
+
+void MaxTrackerProcessor::syncAutoParam(int track, int lane, double norm) {
+    if (track < 0 || track >= mt::kMaxTracks || lane < 0 || lane >= mt::kAutoLanes) return;
+    autoParams_[size_t(track * mt::kAutoLanes + lane)]->setValueNotifyingHost(float(juce::jlimit(0.0, 1.0, norm)));
 }
 
 void MaxTrackerProcessor::rebuildRack() {
+    const juce::ScopedLock bl(buildLock_);
     std::unique_ptr<mt::Song> copy;
     {
         const juce::SpinLock::ScopedLockType l(lock_);
@@ -179,6 +274,7 @@ void MaxTrackerProcessor::prepareToPlay(double sr, int block) {
     sr_ = sr;
     block_ = juce::jmax(block_, block, 512);
     if (changed) {
+        const juce::ScopedLock bl(buildLock_);
         std::unique_ptr<mt::Song> copy;
         {
             const juce::SpinLock::ScopedLockType l(lock_);
@@ -193,9 +289,48 @@ void MaxTrackerProcessor::prepareToPlay(double sr, int block) {
     previewOffs_.clear();
 }
 
+namespace {
+const std::string kCutoffIds[] = {"cutoff", "fltCut", "filterCutoff", "vcfCutoff"};
+const std::string kResoIds[] = {"reso", "fltRes", "resonance", "res"};
+}  // namespace
+
+// One sound parameter moves (an automation lane, a host parameter, FL / RS): the instrument takes it, and in MIDI OUT
+// mode it goes out as the engine's own CC for that parameter (when it has one).
+void MaxTrackerProcessor::applyParam(int track, int slot, const std::string& id, int value7, double norm, bool sound, bool midi,
+                                     int offset, juce::MidiBuffer& out) {
+    const auto& s = *song_;
+    if (track < 0 || track >= s.trackCount() || id.empty()) return;
+    if (sound)
+        if (auto* ins = rack_->get(track, slot)) ins->setParamNorm(id, norm);
+    if (midi) {
+        const auto& snd = slot >= 0 && slot < mt::kBankSlots ? s.bank[size_t(slot)] : s.tracks[size_t(track)].own;
+        if (const auto* spec = maxdesk::synth::engine(snd.engine)) {
+            const int pi = spec->index(id);
+            const int cc = pi >= 0 ? spec->params[size_t(pi)].cc : -1;
+            if (cc >= 0 && cc < 128)
+                out.addEvent(juce::MidiMessage::controllerEvent(juce::jlimit(1, 16, s.tracks[size_t(track)].midiChannel), cc,
+                                                                juce::jlimit(0, 127, value7)), offset);
+        }
+    }
+}
+
 void MaxTrackerProcessor::applyEvent(const mt::SeqEvent& e, bool sound, bool midi, juce::MidiBuffer& out) {
     const auto& s = *song_;
     if (e.track < 0 || e.track >= s.trackCount()) return;
+    if (e.type == mt::SeqEvent::Param) {
+        const auto& tr = s.tracks[size_t(e.track)];
+        const double x = e.velocity / 127.0;
+        if (e.note >= 0 && e.note < int(tr.autoParams.size())) {
+            applyParam(e.track, e.slot, tr.autoParams[size_t(e.note)], e.velocity, x, sound, midi, e.offset, out);
+        } else if (e.note == mt::SeqEvent::kParamCutoff || e.note == mt::SeqEvent::kParamReso) {
+            const auto& snd = e.slot >= 0 && e.slot < mt::kBankSlots ? s.bank[size_t(e.slot)] : tr.own;
+            const auto* spec = maxdesk::synth::engine(snd.engine);
+            if (!spec) return;
+            for (const auto& id : e.note == mt::SeqEvent::kParamCutoff ? kCutoffIds : kResoIds)
+                if (spec->index(id) >= 0) { applyParam(e.track, e.slot, id, e.velocity, x, sound, midi, e.offset, out); break; }
+        }
+        return;
+    }
     if (sound) {
         if (e.type == mt::SeqEvent::Controller) {
             auto& st = rack_->strips[size_t(e.track)];
@@ -381,6 +516,16 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     lastMode_ = mode;
 
     seq_.process(s, playing, stepPos, sps, n, events_);
+
+    // host automation of the lanes (applied at the block start, when a value changed)
+    for (int i = 0; i < kHostAutoParams; ++i) {
+        const float v = autoParams_[size_t(i)]->get();
+        if (v == autoLast_[size_t(i)]) continue;
+        autoLast_[size_t(i)] = v;
+        const int t = i / mt::kAutoLanes, k = i % mt::kAutoLanes;
+        if (t >= s.trackCount() || k >= int(s.tracks[size_t(t)].autoParams.size())) continue;
+        applyParam(t, s.trackSlot(t), s.tracks[size_t(t)].autoParams[size_t(k)], juce::roundToInt(v * 127.f), double(v), sound, sendMidi, 0, midi);
+    }
 
     // editor auditions (block start) and their note-offs
     for (size_t i = 0; i < previewOffs_.size();) {

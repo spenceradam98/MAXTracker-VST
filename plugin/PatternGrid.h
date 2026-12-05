@@ -1,9 +1,12 @@
-// MAX Tracker plugin: the pattern editor. Tracks side by side, one row per step, lanes NOTE INS VOL FX1 FV1 FX2 FV2.
-// Keyboard entry like the app (QWERTY piano rows), block select / copy / paste, transpose, undo.
+// MAX Tracker plugin: the pattern editor. Tracks side by side, one row per step, lanes NOTE INS VOL FX1 FV1 FX2 FV2 and
+// up to 8 automation lanes per track (each drives one parameter of the track's sound).
+// Keyboard entry like the app (QWERTY piano rows); select by cell, lane (click its header) or track (click its name);
+// copy / cut / paste / clear / interpolate; transpose; undo. Right-click a header or a cell for its menu.
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <functional>
+#include <optional>
 
 #include "PluginProcessor.h"
 
@@ -19,12 +22,14 @@ public:
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& w) override;
-    juce::String getTooltip() override { return {}; }
+    juce::String getTooltip() override;
 
     void undo();
     void redo();
     void showPattern(int index);  // the editor switched pattern
     void recordNote(int midi, int velocity);  // a note played in on the MIDI input while REC is armed
+    /// A knob moved with REC armed: writes `value` (0..127) into lane `lane` of track t at the playing row (or the cursor).
+    void recordAutomation(int track, int lane, int value);
     int shownPattern() const { return patIndex_; }
 
     int octave = 4, stepJump = 1;
@@ -34,40 +39,78 @@ public:
     int cursorTrack() const { return cur_.track; }
     int cursorRow() const { return cur_.row; }
 
+    enum Field { Note = 0, Ins, Vol, Fx1, Fv1, Fx2, Fv2, Au0, NumFields = Au0 + mt::kAutoLanes };
+
 private:
-    enum Field { Note = 0, Ins, Vol, Fx1, Fv1, Fx2, Fv2, NumFields };
     struct Cursor { int track = 0, field = 0, row = 0; };
-    struct TrackInfo { juce::String name, sound; juce::Colour colour; bool mute = false, solo = false; int defaultInst = -1; };
+    struct Lane { std::string id; juce::String label, tip; int param = -1; };  // an automation lane of a track
+    struct TrackInfo {
+        juce::String name, sound;
+        juce::Colour colour;
+        bool mute = false, solo = false;
+        int defaultInst = -1;
+        std::string engine;          // the engine the track's lanes address ("" = not an engine)
+        std::vector<Lane> lanes;
+    };
+    struct ClipTrack { std::vector<int> fields; std::vector<mt::Step> steps; };
 
     // layout (in characters of the mono font)
-    int fieldCount() const { return showFx2 ? 7 : 5; }
-    int trackChars() const { return showFx2 ? 24 : 18; }
+    int baseEnd() const { return showFx2 ? 22 : 16; }
+    int laneCount(int t) const { return t >= 0 && t < int(tracks_.size()) ? int(tracks_[size_t(t)].lanes.size()) : 0; }
+    std::vector<int> fieldsOf(int t) const;
+    bool hasField(int t, int f) const;
+    int fieldIndex(int t, int f) const;
+    int fieldChar(int f) const;
+    static int fieldLen(int f);
+    int trackChars(int t) const { return baseEnd() + 2 + 4 * laneCount(t); }
+    float trackX(int t) const;  // x of track t's column (t >= firstTrack_)
     float charW() const { return charW_; }
     int rowH() const { return 16; }
-    int headerH() const { return 42; }
+    int headerH() const { return 60; }
+    int laneRowY() const { return 42; }  // the lane-name row of the header
     int rowNumW() const { return int(charW_ * 4); }
     int visibleRows() const { return juce::jmax(1, (getHeight() - headerH()) / rowH()); }
     int visibleTracks() const;
     juce::Rectangle<int> fieldRect(int track, int field, int row) const;
+    int trackAt(int x) const;
+    int fieldAt(int track, int x) const;
     bool hitTest(juce::Point<int> p, Cursor& out) const;
 
     void moveCursor(int dRow, int dField, bool extend);
     void moveTrack(int d);
     void ensureVisible();
     void clearTyped() { typed_.clear(); }
-    juce::Rectangle<int> selection() const;  // x = first track, y = first row, w = tracks, h = rows
-    bool hasSelection() const { return hasSel_; }
+    // selection: columns (track, field) from the first to the last corner, rows r0..r1
+    struct Sel { int t0, i0, t1, i1, r0, r1; };
+    Sel selection() const;
+    bool inSelection(int t, int f, int row) const;
+    void forEachSelected(const std::function<void(int t, int f, int row)>& fn) const;
+    void selectTrack(int t, bool extend);
+    void selectLane(int t, int f, bool extend);
 
     void pushUndo();
-    void editSteps(const std::function<void(mt::Pattern&)>& fn, bool sounds = false);
+    void editSteps(const std::function<void(mt::Pattern&)>& fn, bool sounds = false, bool undo = true);
     void enterNote(int midi);
     void enterDigitOrLetter(juce::juce_wchar c);
     void clearField(bool wholeStep);
     void copySel(bool cut);
     void paste();
+    void interpolate();
     void transpose(int semis);
     void insertGap(bool pull);
+    void setFxCommand(int t, int f, int row, const char* code);
     void status(const juce::String& s) { if (onStatus) onStatus(s); }
+    void describeCursor();
+
+    // menus
+    void showHeaderMenu(int t, int f);  // f < 0: the track's menu
+    void showCellMenu(int t, int f, int row);
+    void addParamItems(juce::PopupMenu& m, int t, const std::function<void(const std::string&)>& pick, const std::string& current = {});
+    void addLane(int t, const std::string& paramId);
+    void setLaneParam(int t, int lane, const std::string& paramId);
+    void removeLane(int t, int lane);
+    void copyTrackSettings(int t);
+    void pasteTrackSettings(int t);
 
     MaxTrackerProcessor& proc_;
     mt::Pattern pat_;
@@ -78,6 +121,8 @@ private:
     int firstTrack_ = 0, firstRow_ = 0;
     std::string typed_;
     float charW_ = 8.f;
+    juce::uint32 lastRecUndo_ = 0;
     std::vector<std::pair<int, mt::Pattern>> undo_, redo_;
-    static std::vector<std::vector<mt::Step>> clip_;  // [track][row]
+    static std::vector<ClipTrack> clip_;
+    static std::optional<mt::Track> trackClip_;
 };

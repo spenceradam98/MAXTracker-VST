@@ -29,7 +29,9 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
       - name: Tracker core tests
-        run: build/max_tracker_tests tests/data/app_project.json
+        run: |
+          build/max_tracker_tests tests/data/app_project.json
+          build/max_patch_stress
       - name: Plugin host test
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" build/max_host_check_artefacts/Release/max_host_check \
@@ -65,6 +67,7 @@ jobs:
       - name: Tests (Apple Silicon)
         run: |
           build/max_tracker_tests tests/data/app_project.json
+          build/max_patch_stress 3
           build/max_host_check_artefacts/Release/max_host_check "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" tests/data/app_project.json
       - name: Tests (Intel, through Rosetta)
         run: |
@@ -104,6 +107,9 @@ jobs:
           $t = Get-ChildItem build -Recurse -Filter max_tracker_tests.exe | Select-Object -First 1
           & $t.FullName tests\data\app_project.json
           if ($LASTEXITCODE -ne 0) { throw "tracker tests failed" }
+          $ps = Get-ChildItem build -Recurse -Filter max_patch_stress.exe | Select-Object -First 1
+          & $ps.FullName 3
+          if ($LASTEXITCODE -ne 0) { throw "patch stress failed" }
           $h = Get-ChildItem build -Recurse -Filter max_host_check.exe | Select-Object -First 1
           & $h.FullName "build\MAXTracker_artefacts\Release\VST3\MAX Tracker.vst3" tests\data\app_project.json
           if ($LASTEXITCODE -ne 0) { throw "host check failed" }
@@ -112,7 +118,7 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           $v = "$env:GITHUB_REF_NAME" -replace '^v',''
-          if ($v -notmatch '^\d') { $v = "1.0.0" }
+          if ($v -notmatch '^\d') { $v = (Select-String -Path CMakeLists.txt -Pattern 'project\(MaxTrackerVST VERSION ([0-9.]+)').Matches[0].Groups[1].Value }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" packaging\windows\installer.iss
           if ($LASTEXITCODE -ne 0) { throw "installer failed" }
       - uses: actions/upload-artifact@v4

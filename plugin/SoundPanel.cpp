@@ -3,6 +3,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 
 #include "Theme.h"
+#include "UserPatches.h"
 #include "Util.h"
 
 namespace syn = maxdesk::synth;
@@ -11,6 +12,23 @@ namespace syn = maxdesk::synth;
 class SoundPanel::ParamList : public juce::Component {
 public:
     std::function<void(int, double)> onChange;
+    std::function<void(int, int)> onGesture;  // knob grabbed (0) / released (2)
+    std::function<void(int)> onLane;          // the lane button of a knob
+
+    /// Which knobs drive an automation lane of the track (lane number per parameter, -1 = none).
+    void setLanes(const std::vector<int>& laneOf, bool enabled) {
+        for (auto& r : rows_) {
+            if (!r->lane) continue;
+            const int l = r->index < int(laneOf.size()) ? laneOf[size_t(r->index)] : -1;
+            r->lane->setButtonText(l >= 0 ? "A" + juce::String(l + 1) : juce::String("+A"));
+            r->lane->setToggleState(l >= 0, juce::dontSendNotification);
+            r->lane->setEnabled(enabled);
+            r->lane->setTooltip(!enabled ? juce::String("Automation lanes drive the sound the track plays: pick it in EDIT SOUND to use them")
+                                : l >= 0 ? "Lane A" + juce::String(l + 1) + " of this track drives this knob (Reaper parameter T.. A" + juce::String(l + 1) +
+                                               "). Click to remove the lane."
+                                         : juce::String("Add an automation lane for this knob (a pattern lane + a Reaper parameter)"));
+        }
+    }
 
     void build(const syn::EngineSpec* spec, const syn::Patch& values) {
         rows_.clear();
@@ -71,6 +89,7 @@ private:
         std::unique_ptr<juce::Slider> slider;
         std::unique_ptr<juce::ComboBox> combo;
         std::unique_ptr<juce::ToggleButton> toggle;
+        std::unique_ptr<juce::TextButton> lane;
     };
 
     void addRow(int i, const syn::Patch& values) {
@@ -109,7 +128,15 @@ private:
             row->slider->setValue(v, juce::dontSendNotification);
             row->slider->updateText();
             row->slider->onValueChange = [this, i, s = row->slider.get()] { if (onChange) onChange(i, s->getValue()); };
+            row->slider->onDragStart = [this, i] { if (onGesture) onGesture(i, 0); };
+            row->slider->onDragEnd = [this, i] { if (onGesture) onGesture(i, 2); };
             addAndMakeVisible(*row->slider);
+            row->lane = std::make_unique<juce::TextButton>("+A");
+            row->lane->setClickingTogglesState(false);
+            row->lane->setColour(juce::TextButton::buttonOnColourId, theme::autoLane);
+            row->lane->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+            row->lane->onClick = [this, i] { if (onLane) onLane(i); };
+            addAndMakeVisible(*row->lane);
         }
         rows_.push_back(std::move(row));
     }
@@ -124,8 +151,9 @@ private:
                 continue;
             }
             r->bounds = {0, y, w, 22};
-            r->label->setBounds(0, y, 104, 22);
-            auto ctl = juce::Rectangle<int>(106, y + 1, w - 108, 20);
+            r->label->setBounds(0, y, 98, 22);
+            if (r->lane) r->lane->setBounds(98, y + 2, 26, 18);
+            auto ctl = juce::Rectangle<int>(126, y + 1, w - 128, 20);
             if (r->slider) r->slider->setBounds(ctl);
             if (r->combo) r->combo->setBounds(ctl);
             if (r->toggle) r->toggle->setBounds(ctl.withWidth(30));
@@ -235,7 +263,10 @@ SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
     };
     addAndMakeVisible(engine_);
 
-    preset_.setTooltip("Presets (MAX Tracker Mini firmware v10 patches)");
+    preset_.setTooltip("Your user patches, then the factory presets (MAX Tracker Mini firmware v10 patches)");
+    savePatch_.setTooltip("Save this sound as a user patch for this synth (the factory presets are never changed)");
+    savePatch_.onClick = [this] { saveUserPatch(); };
+    addAndMakeVisible(savePatch_);
     preset_.onClick = [this] { showPresetMenu(); };
     prev_.onClick = [this] { stepPreset(-1); };
     next_.onClick = [this] { stepPreset(1); };
@@ -254,7 +285,15 @@ SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
             s.patch = syn::patchToJson(*spec, patch);
             s.preset = -1;
         });
+        paramMoved(index, value, 1);
     };
+    params_->onGesture = [this](int index, int phase) {
+        const auto* spec = syn::engine(sound_.engine);
+        if (!spec || index >= int(spec->params.size())) return;
+        const auto patch = mt::patchOf(*spec, sound_);
+        paramMoved(index, patch[size_t(index)], phase);
+    };
+    params_->onLane = [this](int index) { laneButton(index); };
     viewport_.setViewedComponent(params_.get(), false);
     viewport_.setScrollBarsShown(true, false);
     addAndMakeVisible(viewport_);
@@ -262,6 +301,54 @@ SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
 }
 
 SoundPanel::~SoundPanel() { viewport_.setViewedComponent(nullptr, false); }
+
+bool SoundPanel::editingTrackSound() const {
+    return sound_.isSynthEngine() && (trackDefault_ >= 1 ? target_ == trackDefault_ - 1 : target_ == -1);
+}
+
+// A knob moved (phase 1) or was grabbed / released (0 / 2). When it drives one of the track's lanes, the lane's host
+// parameter follows (so Reaper records automation); with REC armed the value also goes into the pattern (a lane is
+// added for the knob if it has none).
+void SoundPanel::paramMoved(int index, double value, int phase) {
+    if (!editingTrackSound()) return;
+    const auto* spec = syn::engine(sound_.engine);
+    if (!spec || index < 0 || index >= int(spec->params.size())) return;
+    const auto& p = spec->params[size_t(index)];
+    if (p.kind != 'k') return;
+    const double norm = syn::toNorm(p, value);
+    proc_.touchAutoParam(track_, p.id, norm, phase);
+    if (phase != 1 || !proc_.recordArmed.load()) return;
+    int lane = -1;
+    for (size_t k = 0; k < lanes_.size(); ++k)
+        if (lanes_[k] == p.id) lane = int(k);
+    if (lane < 0) {
+        lane = proc_.addAutoLane(track_, p.id);
+        if (lane < 0) { if (onStatus) onStatus("REC: this track already has 8 automation lanes"); return; }
+        refresh(true);
+    }
+    if (onRecordAutomation) onRecordAutomation(track_, lane, juce::roundToInt(norm * 127.0));
+}
+
+void SoundPanel::laneButton(int index) {
+    const auto* spec = syn::engine(sound_.engine);
+    if (!editingTrackSound() || !spec || index < 0 || index >= int(spec->params.size())) return;
+    const auto& id = spec->params[size_t(index)].id;
+    int lane = -1;
+    for (size_t k = 0; k < lanes_.size(); ++k)
+        if (lanes_[k] == id) lane = int(k);
+    const int t = track_;
+    if (lane >= 0) {
+        proc_.edit([&](mt::Song& s) { s.removeAutoLane(t, lane); });
+        if (onStatus) onStatus("Lane A" + juce::String(lane + 1) + " removed");
+    } else {
+        lane = proc_.addAutoLane(t, id);
+        if (onStatus)
+            onStatus(lane < 0 ? juce::String("A track has at most 8 automation lanes")
+                              : "Lane A" + juce::String(lane + 1) + " added: write values in the pattern, or automate T" + juce::String(t + 1).paddedLeft('0', 2) +
+                                    " A" + juce::String(lane + 1) + " in Reaper");
+    }
+    refresh(true);
+}
 
 void SoundPanel::setTrack(int t) {
     if (t == track_) return;
@@ -297,6 +384,8 @@ void SoundPanel::refresh(bool force) {
         tr = s.tracks[size_t(track_)];
         if (target_ == -2) target_ = tr.defaultInst >= 1 ? tr.defaultInst - 1 : -1;
         sound_ = target_ >= 0 ? s.bank[size_t(target_)] : tr.own;
+        trackDefault_ = tr.defaultInst;
+        lanes_ = tr.autoParams;
         for (int i = 0; i < mt::kBankSlots; ++i) slotNames[size_t(i)] = s.bank[size_t(i)].valid() ? util::soundLabel(s.bank[size_t(i)]) : juce::String("-");
         ok = true;
     });
@@ -330,13 +419,16 @@ void SoundPanel::refresh(bool force) {
 
     const auto* bank = mt::presetBank(sound_.engine);
     preset_.setVisible(bank != nullptr);
+    savePatch_.setVisible(bank != nullptr);
     prev_.setVisible(bank != nullptr);
     next_.setVisible(bank != nullptr);
     loadSample_.setVisible(sound_.isSample());
     if (bank)
         preset_.setButtonText(sound_.preset >= 0 && sound_.preset < bank->count
                                   ? juce::String(sound_.preset + 1).paddedLeft('0', 3) + " " + util::utf8(bank->names[sound_.preset])
-                                  : juce::String("CUSTOM PATCH"));
+                                  : !sound_.name.empty() && util::utf8(sound_.name).toUpperCase() != util::engineLabel(sound_.engine)
+                                        ? util::utf8(sound_.name).toUpperCase()
+                                        : juce::String("CUSTOM PATCH"));
     if (sound_.isSample())
         loadSample_.setButtonText(sound_.sample ? "SAMPLE: " + util::utf8(sound_.name).toUpperCase() : juce::String("LOAD SAMPLE..."));
 
@@ -356,12 +448,31 @@ void SoundPanel::rebuildParams() {
     } else if (spec) {
         params_->setValues(values);
     }
+    if (spec) {
+        std::vector<int> laneOf(spec->params.size(), -1);
+        for (size_t k = 0; k < lanes_.size(); ++k)
+            if (const int i = spec->index(lanes_[k]); i >= 0) laneOf[size_t(i)] = int(k);
+        params_->setLanes(laneOf, editingTrackSound());
+    }
 }
 
 void SoundPanel::showPresetMenu() {
     const auto* b = mt::presetBank(sound_.engine);
     if (!b) return;
+    const std::string engine = sound_.engine;
+    const auto user = userpatches::list(engine);
     juce::PopupMenu menu;
+    menu.addSectionHeader("USER PATCHES");
+    if (user.empty()) menu.addItem("(none yet: SAVE stores this sound as one)", false, false, nullptr);
+    for (size_t i = 0; i < user.size(); ++i)
+        menu.addItem(10000 + int(i), user[i].name.toUpperCase(), true, sound_.preset < 0 && util::utf8(sound_.name) == user[i].name);
+    if (!user.empty()) {
+        juce::PopupMenu del;
+        for (size_t i = 0; i < user.size(); ++i) del.addItem(20000 + int(i), user[i].name.toUpperCase());
+        menu.addSubMenu("Delete a user patch", del);
+    }
+    menu.addItem(30000, "Show the user patch folder");
+    menu.addSectionHeader("FACTORY PRESETS");
     std::vector<std::pair<juce::String, juce::PopupMenu>> groups;
     for (int i = 0; i < b->count; ++i) {
         const juce::String g = util::utf8(b->groups[i]).toUpperCase();
@@ -369,11 +480,77 @@ void SoundPanel::showPresetMenu() {
         if (it == groups.end()) { groups.emplace_back(g, juce::PopupMenu()); it = groups.end() - 1; }
         it->second.addItem(i + 1, juce::String(i + 1).paddedLeft('0', 3) + " " + util::utf8(b->names[i]), true, i == sound_.preset);
     }
-    if (groups.size() == 1) menu = groups[0].second;
-    else for (auto& [g, m] : groups) menu.addSubMenu(g.isEmpty() ? juce::String("PRESETS") : g, m);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&preset_), [this](int r) {
-        if (r > 0) editSound([r](mt::Sound& s) { util::applyPreset(s, r - 1); });
+    if (groups.size() == 1) {
+        for (juce::PopupMenu::MenuItemIterator it(groups[0].second); it.next();) menu.addItem(it.getItem());
+    } else {
+        for (auto& [g, m] : groups) menu.addSubMenu(g.isEmpty() ? juce::String("PRESETS") : g, m);
+    }
+    juce::Component::SafePointer<SoundPanel> sp(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&preset_), [sp, user, engine](int r) {
+        if (!sp || r <= 0) return;
+        if (r >= 30000) {
+            userpatches::root().createDirectory();
+            const auto f = userpatches::folder(engine);
+            (f.isDirectory() ? f : userpatches::root()).revealToUser();
+        } else if (r >= 20000) {
+            const auto& e = user[size_t(r - 20000)];
+            e.file.moveToTrash();
+            if (sp->onStatus) sp->onStatus("Deleted user patch " + e.name.toUpperCase() + " (it's in the trash)");
+        } else if (r >= 10000) {
+            const auto& e = user[size_t(r - 10000)];
+            const auto patch = userpatches::load(e.file, engine);
+            if (!patch) { if (sp->onStatus) sp->onStatus("Couldn't read " + e.file.getFullPathName()); return; }
+            const auto name = e.name.toStdString();
+            sp->editSound([&](mt::Sound& s) {
+                if (s.engine != engine) return;
+                s.patch = *patch;
+                s.preset = -1;
+                s.name = name;
+            });
+        } else {
+            sp->editSound([r](mt::Sound& s) { util::applyPreset(s, r - 1); });
+        }
     });
+}
+
+void SoundPanel::saveUserPatch() {
+    if (!sound_.isSynthEngine()) return;
+    saveDialog_ = std::make_unique<juce::AlertWindow>("Save user patch",
+                                                      "A name for this " + util::engineLabel(sound_.engine) +
+                                                          " patch. It's saved next to the factory presets, which stay as they are.",
+                                                      juce::MessageBoxIconType::NoIcon, this);
+    const bool named = !sound_.name.empty() && util::utf8(sound_.name).toUpperCase() != util::engineLabel(sound_.engine);
+    saveDialog_->addTextEditor("name", named ? util::utf8(sound_.name) : juce::String("MY PATCH"));
+    saveDialog_->addButton("SAVE", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    saveDialog_->addButton("CANCEL", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<SoundPanel> sp(this);
+    saveDialog_->enterModalState(true, juce::ModalCallbackFunction::create([sp](int r) {
+        if (!sp || !sp->saveDialog_) return;
+        const auto name = sp->saveDialog_->getTextEditorContents("name").trim();
+        sp->saveDialog_.reset();
+        if (r != 1 || name.isEmpty()) return;
+        if (userpatches::fileFor(sp->sound_.engine, name).existsAsFile()) {
+            juce::AlertWindow::showAsync(juce::MessageBoxOptions()
+                                             .withTitle("Replace user patch?")
+                                             .withMessage("You already have a user patch called " + name.toUpperCase() + ". Replace it?")
+                                             .withButton("REPLACE")
+                                             .withButton("CANCEL")
+                                             .withAssociatedComponent(sp.getComponent()),
+                                         [sp, name](int rr) { if (sp && rr == 1) sp->writeUserPatch(name); });
+            return;
+        }
+        sp->writeUserPatch(name);
+    }), false);
+}
+
+void SoundPanel::writeUserPatch(const juce::String& name) {
+    const auto* spec = syn::engine(sound_.engine);
+    if (!spec) return;
+    const auto err = userpatches::save(sound_.engine, name, syn::patchToJson(*spec, mt::patchOf(*spec, sound_)));
+    if (err.isNotEmpty()) { if (onStatus) onStatus(err); return; }
+    const auto n = name.toStdString();
+    editSound([&](mt::Sound& s) { s.name = n; s.preset = -1; });
+    if (onStatus) onStatus("Saved user patch " + name.toUpperCase() + " (" + userpatches::fileFor(sound_.engine, name).getFullPathName() + ")");
 }
 
 void SoundPanel::stepPreset(int d) {
@@ -446,6 +623,8 @@ void SoundPanel::resized() {
     if (preset_.isVisible()) {
         auto a = row(24);
         prev_.setBounds(a.removeFromLeft(26));
+        savePatch_.setBounds(a.removeFromRight(48));
+        a.removeFromRight(4);
         next_.setBounds(a.removeFromRight(26));
         preset_.setBounds(a.reduced(3, 0));
     }

@@ -19,6 +19,8 @@ constexpr int kBankSlots = 48;
 constexpr int kMaxSteps = 256;
 constexpr int kMaxPatterns = 128;
 constexpr int kDrumVoices = 11;
+constexpr int kAutoLanes = 8;     // automation lanes per track (each drives one parameter of the track's sound)
+constexpr int kAppMacroLanes = 32;  // the web app's macro1..macro32 lanes
 
 enum : int16_t { kNoteEmpty = -1, kNoteOff = -2 };
 
@@ -38,6 +40,7 @@ struct Step {
     int8_t chordN = 0;
     std::string chordSym;           // the app's label ("Cm7"), kept for the round trip
     std::array<uint8_t, kDrumVoices> drums{};  // 0 = no hit, else velocity 1..127
+    std::array<int16_t, kAutoLanes> au{-1, -1, -1, -1, -1, -1, -1, -1};  // automation lane values 0..127, -1 = none
 
     bool empty() const;
     bool hasDrums() const;
@@ -95,6 +98,7 @@ struct Track {
     int defaultInst = -1;          // bank slot new notes get, and that plays a step with no INS (-1 = own sound)
     bool hold = false;             // HOLD: a note sounds until the next note / OFF (else one step, as the app)
     bool ownOutput = false;        // instrument mode: the track plays on its own output pair instead of the main mix
+    std::vector<std::string> autoParams;  // automation lanes: the parameter id each one drives on the track's sound
     nlohmann::ordered_json extra;  // the app's other track settings, untouched
 };
 
@@ -114,6 +118,13 @@ struct Song {
     int trackCount() const { return int(tracks.size()); }
     /// The sound a step plays on track t (bank slot, else the track's default instrument, else its own sound).
     const Sound* soundFor(int t, const Step& s, int* slotOut = nullptr) const;
+    /// The sound a track's lanes (and live MIDI) address: its default instrument's slot, else its own sound.
+    const Sound& trackSound(int t) const;
+    int trackSlot(int t) const;  // that slot 0..47, or -1 for the track's own sound
+    /// Adds an automation lane for `paramId` on track t (or returns the lane already driving it); -1 when full.
+    int addAutoLane(int t, const std::string& paramId);
+    /// Removes lane k of track t; the lanes after it move up (in every pattern).
+    void removeAutoLane(int t, int k);
     void addTrack();
     void removeTrack(int t);
     int addPattern(int len, int afterIndex = -1);   // returns the new index
@@ -138,5 +149,11 @@ std::string base64Encode(const uint8_t* data, size_t n);
 /// PCM 8/16/24/32-bit or float WAV → SampleData (nullptr when it can't be read).
 std::shared_ptr<SampleData> decodeWav(const uint8_t* data, size_t n);
 std::string encodeWav16(const SampleData& s);   // → base64 WAV
+
+// ---- the web app's macro lanes -----------------------------------------------------------------------------------
+/// The parameter the app's macro lane `lane` (0..31) drives on `engine` ("" = none / unknown engine).
+const std::string& appMacroParam(const std::string& engine, int lane);
+/// The app macro lane (0..31) that drives `param` on `engine`, or -1.
+int appMacroLane(const std::string& engine, const std::string& param);
 
 }  // namespace mt

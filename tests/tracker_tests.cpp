@@ -329,6 +329,79 @@ int main(int argc, char** argv) {
         CHECK(renderPeak(*ins, 72, 0.5f) > 0.1f);
     }
 
+    // ---- automation lanes ----
+    {
+        Song s = Song::blank(2, 16);
+        CHECK(s.addAutoLane(0, "cutoff") == 0);
+        CHECK(s.addAutoLane(0, "reso") == 1);
+        CHECK(s.addAutoLane(0, "cutoff") == 0);  // already there
+        s.patterns[0].at(0, 0).au[0] = 10;
+        s.patterns[0].at(0, 0).note = 60;
+        s.patterns[0].at(0, 4).au[1] = 127;
+        CHECK(!s.patterns[0].at(0, 4).empty());
+        // the lane's event comes before the note on the same step, and carries the value
+        auto ev = run(s, 0.6);
+        CHECK(!ev.empty() && ev[0].e.type == SeqEvent::Param && ev[0].e.note == 0 && ev[0].e.velocity == 10 && ev[0].time == 0);
+        CHECK(ev.size() >= 2 && ev[1].e.type == SeqEvent::NoteOn);
+        auto pv = filter(ev, SeqEvent::Param);
+        CHECK(pv.size() == 2 && pv[1].e.note == 1 && pv[1].e.velocity == 127 && pv[1].time == 4 * 6000 && pv[1].e.slot == -1);
+        // round trip through the project file
+        Song b = songFromJson(songToJson(s));
+        CHECK(b.tracks[0].autoParams.size() == 2 && b.tracks[0].autoParams[0] == "cutoff" && b.tracks[0].autoParams[1] == "reso");
+        CHECK(b.patterns[0].at(0, 0).au[0] == 10 && b.patterns[0].at(0, 4).au[1] == 127 && b.patterns[0].at(0, 1).au[0] == -1);
+        // the app sees them on its macro lanes too (MAX SYNTH: macro1 = cutoff, macro2 = reso)
+        const auto j = songToJson(s);
+        CHECK(j["patterns"][0]["tracks"][0][0]["macro1"] == 10);
+        CHECK(j["patterns"][0]["tracks"][0][4]["macro2"] == 127);
+        // removing a lane moves the later ones up
+        s.removeAutoLane(0, 0);
+        CHECK(s.tracks[0].autoParams.size() == 1 && s.tracks[0].autoParams[0] == "reso");
+        CHECK(s.patterns[0].at(0, 4).au[0] == 127 && s.patterns[0].at(0, 0).au[0] == -1);
+        // at most 8
+        Song c = Song::blank(1, 16);
+        const char* ids[] = {"cutoff", "reso", "filtDrive", "fEnvAmt", "hp1", "glideTime", "osc1PW", "osc2FM", "ampA"};
+        int last = 0;
+        for (auto* id : ids) last = c.addAutoLane(0, id);
+        CHECK(last == -1 && c.tracks[0].autoParams.size() == 8);
+    }
+    {
+        // a project from the web app: macro lanes land on the parameters they drive there
+        nlohmann::ordered_json st = {{"note", "C-4"}, {"macro1", 33}, {"macro9", 99}};
+        nlohmann::ordered_json j = {{"format", "maxtracker-project"}, {"version", 2}, {"bpm", 120},
+                                    {"patterns", {{{"tracks", {{st}}}}}}, {"song", {0}},
+                                    {"tracks", {{{"name", "A"}, {"engine", "maxsynth"}, {"synth", nlohmann::ordered_json::object()}}}}};
+        Song s = songFromJson(j);
+        CHECK(appMacroParam("maxsynth", 0) == "cutoff");
+        CHECK(appMacroLane("maxsynth", "reso") == 1);
+        CHECK(s.tracks[0].autoParams.size() == 2);
+        if (s.tracks[0].autoParams.size() == 2) {
+            CHECK(s.tracks[0].autoParams[0] == "cutoff" && s.patterns[0].at(0, 0).au[0] == 33);
+            CHECK(s.tracks[0].autoParams[1] == appMacroParam("maxsynth", 8) && s.patterns[0].at(0, 0).au[1] == 99);
+        }
+    }
+    {
+        // FL / RS commands move the sound's cutoff / resonance on the step's sound
+        Song s = Song::blank(1, 16);
+        auto& st = s.patterns[0].at(0, 2);
+        st.fx1[0] = 'F'; st.fx1[1] = 'L'; st.fv1 = 64;
+        st.fx2[0] = 'R'; st.fx2[1] = 'S'; st.fv2 = 5;
+        auto pv = filter(run(s, 0.4), SeqEvent::Param);
+        CHECK(pv.size() == 2 && pv[0].e.note == SeqEvent::kParamCutoff && pv[0].e.velocity == 64 && pv[0].time == 2 * 6000);
+        CHECK(pv.size() == 2 && pv[1].e.note == SeqEvent::kParamReso && pv[1].e.velocity == 5);
+        // and an engine takes a parameter by id
+        Sound snd;
+        snd.engine = "maxsynth";
+        snd.patch = nlohmann::ordered_json::object();
+        auto ins = makeInstrument(snd);
+        CHECK(ins && ins->setParamNorm("cutoff", 0.25));
+        CHECK(ins && !ins->setParamNorm("noSuchParam", 0.25));
+        if (auto* e = dynamic_cast<EngineInstrument*>(ins.get())) {
+            const auto& sp = e->engine().spec();
+            const int i = sp.index("cutoff");
+            CHECK(i >= 0 && std::abs(maxdesk::synth::toNorm(sp.params[size_t(i)], e->engine().param(i)) - 0.25) < 1e-6);
+        }
+    }
+
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

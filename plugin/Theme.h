@@ -8,7 +8,7 @@ const juce::Colour bg{0xff0b0d10}, panel{0xff13161b}, panel2{0xff1a1e25}, line{0
     dim{0xff7d8794}, accent{0xff4ad9d9}, warn{0xffe8a04a}, bad{0xffe85a5a}, good{0xff54e06a};
 // lane colours (the app's LANE_DEFS)
 const juce::Colour note{0xff3fd6d6}, inst{0xffe8d168}, vol{0xff54e06a}, fx1{0xffe8a04a}, fx2{0xffe8704a}, chord{0xffe06aa6},
-    drum{0xffff7a4a};
+    drum{0xffff7a4a}, autoLane{0xffb58ae8};
 
 juce::Font mono(float size = 13.f, bool bold = false);
 juce::Font ui(float size = 13.f, bool bold = false);

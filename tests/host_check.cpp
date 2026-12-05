@@ -281,6 +281,62 @@ int main(int argc, char** argv) {
         std::printf("state: %zu bytes\n", size_t(st.getSize()));
     }
 
+    // ---- automation lanes: host parameters and pattern lanes ----
+    {
+        std::printf("parameters: %d\n", plug->getParameters().size());
+        CHECK(plug->getParameters().size() >= 6 + 128, "automation lane parameters missing (%d)", plug->getParameters().size());
+        // one MAX SYNTH track (no filter envelope) holding a long note, lane A1 = cutoff
+        auto project = [](const juce::String& autoField) {
+            return juce::String(R"({"format":"maxtracker-project","version":2,"bpm":120,"playMode":"pattern",)"
+                                R"("patterns":[{"tracks":[[{"note":"C-3")") + autoField + R"(}]]}],"song":[0],)"
+                   R"("tracks":[{"name":"A","engine":"maxsynth","synth":{"fEnvAmt":0},"plugin":{"hold":true,"autoLanes":["cutoff"]}}]})";
+        };
+        auto st = stateFor(project(""), 0);
+        plug->setStateInformation(st.getData(), int(st.getSize()));
+        for (int i = 0; i < 5; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        juce::AudioProcessorParameter* a1 = nullptr;
+        for (auto* x : plug->getParameters())
+            if (x->getName(64).startsWithIgnoreCase("T01 A1")) { a1 = x; break; }
+        CHECK(a1 != nullptr, "no T01 A1 parameter");
+        if (a1) {
+            std::printf("lane parameter name: \"%s\"\n", a1->getName(64).toRawUTF8());
+            CHECK(a1->getName(64).containsIgnoreCase("CUTOFF"), "T01 A1 is not named after its parameter: %s", a1->getName(64).toRawUTF8());
+            auto level = [&](float v) {
+                a1->setValueNotifyingHost(v);
+                head.playing = true; head.ppq = 0;
+                run(*plug, head, 0.25, sr, block);
+                auto o = run(*plug, head, 0.25, sr, block);  // the sustained note
+                head.playing = false;
+                run(*plug, head, 0.3, sr, block);
+                return std::sqrt(o.sumSq / double(std::max<long long>(1, o.frames * 2)));
+            };
+            const double dark = level(0.05f), bright = level(1.f);
+            std::printf("host automation of CUTOFF: rms %.4f at 0.05, %.4f at 1.0\n", dark, bright);
+            CHECK(bright > dark * 1.5 && dark >= 0, "automating T01 A1 didn't change the sound (%f vs %f)", dark, bright);
+        }
+        // the pattern's lane value moves it the same way, and goes out as the parameter's CC in MIDI OUT mode
+        auto lane = [&](int v, int modeIndex) {
+            auto s2 = stateFor(project(R"(,"auto":[)" + juce::String(v) + "]"), modeIndex);
+            plug->setStateInformation(s2.getData(), int(s2.getSize()));
+            head.playing = true; head.ppq = 0;
+            auto o = run(*plug, head, 0.5, sr, block);
+            head.playing = false;
+            run(*plug, head, 0.3, sr, block);
+            return o;
+        };
+        auto lo = lane(5, 0), hi = lane(127, 0);
+        const double rlo = std::sqrt(lo.sumSq / double(std::max<long long>(1, lo.frames * 2)));
+        const double rhi = std::sqrt(hi.sumSq / double(std::max<long long>(1, hi.frames * 2)));
+        std::printf("pattern lane CUTOFF: rms %.4f at 5, %.4f at 127\n", rlo, rhi);
+        CHECK(rhi > rlo * 1.5, "the pattern's automation lane didn't change the sound (%f vs %f)", rlo, rhi);
+        auto mo = lane(100, 1);
+        int ccs = 0;
+        for (auto& e : mo.midi)
+            if (e.m.isController() && e.m.getControllerValue() == 100) ++ccs;
+        std::printf("MIDI OUT: %d CC messages with the lane's value\n", ccs);
+        CHECK(ccs >= 1, "the lane's value didn't go out as a CC in MIDI OUT mode");
+    }
+
     // ---- editor ----
     if (argc > 3) {
         std::unique_ptr<juce::AudioProcessorEditor> ed(plug->createEditorIfNeeded());
