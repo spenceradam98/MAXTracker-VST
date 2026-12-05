@@ -38,20 +38,16 @@ option(MAX_COPY_PLUGINS "Copy the plugin into the system plugin folders after bu
 option(MAX_BUILD_PLUGIN "Build the plugin (OFF = only the tracker core and its tests)" ON)
 
 # ---- the synth engines: MaxSample 0.8.1's C++ core (the line-for-line port of MAX Tracker's engines), as in MAX Engines
-set(MAX_CORE_SOURCES
-  core/src/audio_buffer.cpp core/src/wav_io.cpp core/src/fft.cpp core/src/dsp.cpp core/src/onset.cpp
-  core/src/features.cpp core/src/categorizer.cpp core/src/fingerprint.cpp core/src/crawler.cpp
-  core/src/slicer.cpp core/src/bridge.cpp core/src/kit.cpp core/src/print_engine.cpp core/src/zip.cpp
-  core/src/maxkit.cpp core/src/es2.cpp core/src/library.cpp core/src/sort_files.cpp core/src/autosampler.cpp core/src/midi.cpp
-  core/src/vox.cpp core/src/music.cpp core/src/speech.cpp
-  core/src/fx_spec.cpp core/src/fx_dsp.cpp core/src/fx_pedal.cpp core/src/hwsync.cpp core/src/dj.cpp
+set(MAX_CORE_SOURCES  # only what the engines need
+  core/src/audio_buffer.cpp core/src/dsp.cpp core/src/fft.cpp core/src/fx_dsp.cpp core/src/fx_spec.cpp core/src/fx_pedal.cpp
   core/src/synth_spec.cpp core/src/synth_dsp.cpp core/src/synth_va.cpp core/src/synth_analog.cpp core/src/synth_proteus.cpp
   core/src/synth_dx7.cpp core/src/synth_xsynth.cpp core/src/synth_nova.cpp core/src/synth_xcore.cpp core/src/synth_vocoder.cpp
-  core/src/synth_ps2.cpp core/src/synth_rd9.cpp core/src/synth_mc303.cpp core/src/synth_808.cpp
-  core/src/synth_data.cpp core/src/rack.cpp core/src/rhythm.cpp)
+  core/src/synth_ps2.cpp core/src/synth_rd9.cpp core/src/synth_mc303.cpp core/src/synth_808.cpp core/src/synth_data.cpp)
 add_library(max_core STATIC ${MAX_CORE_SOURCES})
 target_include_directories(max_core PUBLIC core/include third_party)
-if(NOT MSVC)
+if(MSVC)
+  target_compile_definitions(max_core PUBLIC _USE_MATH_DEFINES NOMINMAX)
+else()
   target_compile_options(max_core PRIVATE -Wno-sign-compare)
 endif()
 find_package(Threads REQUIRED)
