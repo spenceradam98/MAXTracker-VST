@@ -20,7 +20,7 @@ if(APPLE OR CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
   endif()
 endif()
 
-project(MaxTrackerVST VERSION 1.1.0 LANGUAGES C CXX)
+project(MaxTrackerVST VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,7 +55,7 @@ target_link_libraries(max_core PUBLIC Threads::Threads)
 
 # ---- the tracker: song model, MAX Tracker project files, sequencer, instruments (no JUCE) ----
 add_library(max_tracker STATIC
-  tracker/song.cpp tracker/sequencer.cpp tracker/instruments.cpp tracker/rack.cpp tracker/presets.cpp)
+  tracker/song.cpp tracker/curves.cpp tracker/midimap.cpp tracker/bridge.cpp tracker/sequencer.cpp tracker/instruments.cpp tracker/rack.cpp tracker/presets.cpp)
 target_include_directories(max_tracker PUBLIC tracker PRIVATE presets)
 target_link_libraries(max_tracker PUBLIC max_core)
 
@@ -63,6 +63,9 @@ add_executable(max_tracker_tests tests/tracker_tests.cpp)
 target_link_libraries(max_tracker_tests PRIVATE max_tracker)
 enable_testing()
 add_test(NAME tracker COMMAND max_tracker_tests)
+add_executable(max_upstream_tests tests/upstream_tests.cpp)
+target_link_libraries(max_upstream_tests PRIVATE max_tracker)
+add_test(NAME upstream COMMAND max_upstream_tests)
 add_executable(max_patch_stress tests/patch_stress.cpp)
 target_link_libraries(max_patch_stress PRIVATE max_tracker)
 add_test(NAME patch_stress COMMAND max_patch_stress)
@@ -105,7 +108,7 @@ juce_add_plugin(MAXTracker
   COPY_PLUGIN_AFTER_BUILD ${MAX_COPY_PLUGINS})
 
 target_sources(MAXTracker PRIVATE
-  plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/Theme.cpp)
+  plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/ExtPanel.cpp plugin/AutomationBox.cpp plugin/Theme.cpp)
 target_include_directories(MAXTracker PRIVATE plugin)
 target_compile_definitions(MAXTracker PRIVATE
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_DISPLAY_SPLASH_SCREEN=0
@@ -126,7 +129,7 @@ if(MAX_BUILD_HOST_CHECK)
   # renders the plugin window to a PNG without a host (docs screenshots)
   juce_add_console_app(max_editor_shot PRODUCT_NAME "max_editor_shot")
   target_sources(max_editor_shot PRIVATE tests/editor_shot.cpp
-    plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/Theme.cpp)
+    plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/ExtPanel.cpp plugin/AutomationBox.cpp plugin/Theme.cpp)
   target_include_directories(max_editor_shot PRIVATE plugin)
   target_compile_definitions(max_editor_shot PRIVATE JucePlugin_Name="MAX Tracker" JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1)

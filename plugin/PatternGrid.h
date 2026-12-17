@@ -38,6 +38,8 @@ public:
     std::function<void()> onTrackChanged;  // the cursor moved to another track
     int cursorTrack() const { return cur_.track; }
     int cursorRow() const { return cur_.row; }
+    /// The automation lane the cursor is in (0..7), or -1.
+    int cursorLane() const { return cur_.field >= Au0 ? cur_.field - Au0 : -1; }
 
     enum Field { Note = 0, Ins, Vol, Fx1, Fv1, Fx2, Fv2, Au0, NumFields = Au0 + mt::kAutoLanes };
 
@@ -50,6 +52,8 @@ private:
         bool mute = false, solo = false;
         int defaultInst = -1;
         std::string engine;          // the engine the track's lanes address ("" = not an engine)
+        bool ext = false;            // plays an external instrument
+        std::vector<std::string> extNames;  // its parameters
         std::vector<Lane> lanes;
     };
     struct ClipTrack { std::vector<int> fields; std::vector<mt::Step> steps; };

@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 
 #include <cmath>
+#include <set>
 
 #include "PluginEditor.h"
 #include "presets.hpp"
@@ -49,6 +50,39 @@ private:
     int index_;
 };
 
+// BRIDGE ID: a number that names this instance's bridge files; shown as "MT-123456". Not automatable.
+class MaxTrackerProcessor::BridgeParam : public juce::AudioParameterInt {
+public:
+    explicit BridgeParam(int initial)
+        : juce::AudioParameterInt(juce::ParameterID{"bridgeId", 1}, "BRIDGE ID", 1, 999999, initial,
+                                  juce::AudioParameterIntAttributes()
+                                      .withStringFromValueFunction([](int v, int) { return "MT-" + juce::String(v).paddedLeft('0', 6); })
+                                      .withValueFromStringFunction([](const juce::String& t) { return t.retainCharacters("0123456789").getIntValue(); })
+                                      .withAutomatable(false)) {}
+};
+
+class MaxTrackerProcessor::BridgeTimer : public juce::Timer {
+public:
+    explicit BridgeTimer(MaxTrackerProcessor& p) : p_(p) { startTimer(200); }
+    void timerCallback() override { p_.pollBridge(); }
+private:
+    MaxTrackerProcessor& p_;
+};
+
+namespace {
+// bridge ids in use in this process (two instances never share one, even after a copy / paste of the FX)
+juce::CriticalSection& idLock() { static juce::CriticalSection c; return c; }
+std::set<int>& idsInUse() { static std::set<int> s; return s; }
+int freshBridgeId() {
+    juce::Random r;
+    const juce::ScopedLock l(idLock());
+    for (;;) {
+        const int id = 1 + r.nextInt(999999);
+        if (!idsInUse().count(id)) return id;
+    }
+}
+}  // namespace
+
 MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
     maxdesk::synth::warmTables();
     addParameter(modeParam_ = new juce::AudioParameterChoice(juce::ParameterID{"mode", 1}, "MODE",
@@ -66,14 +100,132 @@ MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
         autoLast_[size_t(i)] = autoParams_[size_t(i)]->get();
     }
 
+    // after the lanes, so the lanes keep their parameter indices from 1.1
+    addParameter(bridgeParam_ = new BridgeParam(freshBridgeId()));
+    claimBridgeId(bridgeParam_->get());
+
     song_ = std::make_unique<mt::Song>(mt::Song::blank(8, 16));
     rack_ = mt::Rack::build(*song_, sr_, block_, nullptr);
     updateAutoNames();
+#ifdef JucePlugin_VersionString
+    bridgeInfo_.version = JucePlugin_VersionString;
+#endif
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr) bridgeTimer_ = std::make_unique<BridgeTimer>(*this);
     events_.reserve(4096);
     previewOffs_.reserve(64);
 }
 
-MaxTrackerProcessor::~MaxTrackerProcessor() { cancelPendingUpdate(); }
+MaxTrackerProcessor::~MaxTrackerProcessor() {
+    cancelPendingUpdate();
+    bridgeTimer_.reset();
+    if (bridgeIdClaimed_ > 0) {
+        bridgeFolder().getChildFile(bridgeId() + ".json").deleteFile();
+        const juce::ScopedLock l(idLock());
+        idsInUse().erase(bridgeIdClaimed_);
+    }
+}
+
+// ---- the bridge to Reaper scripts --------------------------------------------------------------------------------------
+juce::File MaxTrackerProcessor::bridgeFolder() {
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MAX Tracker").getChildFile("Bridge");
+}
+
+juce::String MaxTrackerProcessor::bridgeId() const { return "MT-" + juce::String(bridgeParam_->get()).paddedLeft('0', 6); }
+
+void MaxTrackerProcessor::claimBridgeId(int id) {
+    int use = id;
+    {
+        const juce::ScopedLock l(idLock());
+        if (bridgeIdClaimed_ > 0) idsInUse().erase(bridgeIdClaimed_);
+        if (use < 1 || idsInUse().count(use)) use = 0;
+    }
+    if (use == 0) use = freshBridgeId();
+    {
+        const juce::ScopedLock l(idLock());
+        idsInUse().insert(use);
+    }
+    // the old id's state file goes (a copied instance gets its own)
+    if (bridgeIdClaimed_ > 0 && bridgeIdClaimed_ != use)
+        bridgeFolder().getChildFile("MT-" + juce::String(bridgeIdClaimed_).paddedLeft('0', 6) + ".json").deleteFile();
+    bridgeIdClaimed_ = use;
+    if (bridgeParam_->get() != use) bridgeParam_->setValueNotifyingHost(bridgeParam_->convertTo0to1(float(use)));
+    bridgeWrittenVersion_ = -1;
+}
+
+mt::BridgeResult MaxTrackerProcessor::runBridgeCommand(const nlohmann::ordered_json& cmd) {
+    std::unique_ptr<mt::Song> copy;
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        copy = std::make_unique<mt::Song>(*song_);
+    }
+    auto r = mt::applyBridgeCommand(*copy, cmd);
+    if (r.replaced) {
+        replaceSong(std::move(*copy));
+    } else {
+        edit([&](mt::Song& s) { s = std::move(*copy); }, true);
+        if (r.soundsChanged) panic();
+    }
+    if (r.mode >= 0) modeParam_->setValueNotifyingHost(modeParam_->convertTo0to1(float(r.mode)));
+    bridgeInfo_.lastSeq = r.seq;
+    bridgeInfo_.lastOk = r.ok;
+    bridgeInfo_.lastMessage = r.message;
+    writeBridgeState();
+    return r;
+}
+
+void MaxTrackerProcessor::writeBridgeState() {
+    bridgeInfo_.id = bridgeId().toStdString();
+    bridgeInfo_.mode = modeParam_->getIndex();
+    bridgeInfo_.followHost = followParam_->get();
+    std::string text;
+    read([&](const mt::Song& s) { text = mt::bridgeState(s, bridgeInfo_).dump(1); });
+    auto dir = bridgeFolder();
+    if (!dir.isDirectory() && !dir.createDirectory()) return;
+    const auto f = dir.getChildFile(bridgeId() + ".json");
+    const auto tmp = dir.getChildFile(bridgeId() + ".json.tmp");
+    if (tmp.replaceWithText(juce::String(juce::CharPointer_UTF8(text.c_str())), false, false, "\n")) tmp.moveFileTo(f);
+    bridgeWrittenVersion_ = songVersion_.load();
+    bridgeWrittenMode_ = bridgeInfo_.mode;
+}
+
+void MaxTrackerProcessor::pollBridge() {
+    if (bridgeParam_->get() != bridgeIdClaimed_) claimBridgeId(bridgeParam_->get());  // the host restored another id
+    const auto dir = bridgeFolder();
+    const auto cmdFile = dir.getChildFile(bridgeId() + ".cmd.json");
+    if (cmdFile.existsAsFile()) {
+        const auto text = cmdFile.loadFileAsString();
+        cmdFile.deleteFile();
+        try {
+            runBridgeCommand(nlohmann::ordered_json::parse(text.toStdString()));
+        } catch (const std::exception& e) {
+            bridgeInfo_.lastOk = false;
+            bridgeInfo_.lastMessage = std::string("The command file isn't JSON: ") + e.what();
+            writeBridgeState();
+        }
+        return;
+    }
+    if (songVersion_.load() != bridgeWrittenVersion_ || modeParam_->getIndex() != bridgeWrittenMode_) writeBridgeState();
+}
+
+void MaxTrackerProcessor::sendExternalParam(int track, int extIndex, double norm) {
+    int s1, n1, s2, n2;
+    extFifo_.prepareToWrite(1, s1, n1, s2, n2);
+    if (n1 > 0) {
+        extSends_[size_t(s1)] = {track, extIndex, float(norm)};
+        extFifo_.finishedWrite(1);
+    }
+    touchAutoParam(track, mt::extParamId(extIndex), norm, 1);
+}
+
+std::vector<uint8_t> MaxTrackerProcessor::exportMidi(const mt::MidiExportOptions& o) const {
+    std::unique_ptr<mt::Song> copy;
+    {
+        const juce::SpinLock::ScopedLockType l(lock_);
+        copy = std::make_unique<mt::Song>(*song_);
+    }
+    copy->bpm = hasHostTempo() ? currentBpm() : copy->bpm;
+    return mt::exportMidi(*copy, o);
+}
 
 // ---- song access -------------------------------------------------------------------------------------------------
 void MaxTrackerProcessor::read(const std::function<void(const mt::Song&)>& fn) const {
@@ -131,12 +283,7 @@ void MaxTrackerProcessor::updateAutoNames() {
             juce::String n = "T" + juce::String(t + 1).paddedLeft('0', 2) + " A" + juce::String(k + 1) + " ";
             juce::String what = "-";
             if (t < s.trackCount() && k < int(s.tracks[size_t(t)].autoParams.size())) {
-                const auto& id = s.tracks[size_t(t)].autoParams[size_t(k)];
-                const auto& snd = s.trackSound(t);
-                const auto* spec = maxdesk::synth::engine(snd.engine);
-                const int pi = spec ? spec->index(id) : -1;
-                what = pi >= 0 ? juce::String(juce::CharPointer_UTF8(spec->params[size_t(pi)].label.c_str())).toUpperCase()
-                               : juce::String(juce::CharPointer_UTF8(id.c_str())).toUpperCase();
+                what = juce::String(juce::CharPointer_UTF8(s.laneLabel(t, k).c_str())).toUpperCase();
                 if (what.isEmpty()) what = "-";
             }
             names.add(n + what);
@@ -294,40 +441,42 @@ const std::string kCutoffIds[] = {"cutoff", "fltCut", "filterCutoff", "vcfCutoff
 const std::string kResoIds[] = {"reso", "fltRes", "resonance", "res"};
 }  // namespace
 
-// One sound parameter moves (an automation lane, a host parameter, FL / RS): the instrument takes it, and in MIDI OUT
-// mode it goes out as the engine's own CC for that parameter (when it has one).
-void MaxTrackerProcessor::applyParam(int track, int slot, const std::string& id, int value7, double norm, bool sound, bool midi,
-                                     int offset, juce::MidiBuffer& out) {
+// One sound parameter moves (an automation lane or curve, a host parameter, FL / RS): the instrument takes it, and in
+// MIDI OUT mode (or always, on an external track) it goes out as MIDI: the engine's own CC for that parameter, or the
+// external parameter's message.
+void MaxTrackerProcessor::applyParam(int track, int slot, const std::string& id, double norm, bool sound, bool midi, int offset,
+                                     juce::MidiBuffer& out, bool fromCurve) {
     const auto& s = *song_;
     if (track < 0 || track >= s.trackCount() || id.empty()) return;
-    if (sound)
+    const bool ext = s.tracks[size_t(track)].ext.enabled;
+    if (sound && !ext)
         if (auto* ins = rack_->get(track, slot)) ins->setParamNorm(id, norm);
-    if (midi) {
-        const auto& snd = slot >= 0 && slot < mt::kBankSlots ? s.bank[size_t(slot)] : s.tracks[size_t(track)].own;
-        if (const auto* spec = maxdesk::synth::engine(snd.engine)) {
-            const int pi = spec->index(id);
-            const int cc = pi >= 0 ? spec->params[size_t(pi)].cc : -1;
-            if (cc >= 0 && cc < 128)
-                out.addEvent(juce::MidiMessage::controllerEvent(juce::jlimit(1, 16, s.tracks[size_t(track)].midiChannel), cc,
-                                                                juce::jlimit(0, 127, value7)), offset);
-        }
+    if (midi || ext) {
+        mt::MidiBytes m[4];
+        const int n = mt::paramMidi(s, track, slot, id, norm, m);
+        if (fromCurve && !curveDedupe_.pass(track, m, n)) return;
+        for (int i = 0; i < n; ++i) out.addEvent(m[i].b, m[i].len, offset);
     }
 }
 
 void MaxTrackerProcessor::applyEvent(const mt::SeqEvent& e, bool sound, bool midi, juce::MidiBuffer& out) {
     const auto& s = *song_;
     if (e.track < 0 || e.track >= s.trackCount()) return;
+    if (s.tracks[size_t(e.track)].ext.enabled) {  // an external instrument: MIDI in every mode, no MAX sound
+        sound = false;
+        midi = true;
+    }
     if (e.type == mt::SeqEvent::Param) {
         const auto& tr = s.tracks[size_t(e.track)];
-        const double x = e.velocity / 127.0;
+        const double x = e.norm >= 0 ? double(e.norm) : e.velocity / 127.0;
         if (e.note >= 0 && e.note < int(tr.autoParams.size())) {
-            applyParam(e.track, e.slot, tr.autoParams[size_t(e.note)], e.velocity, x, sound, midi, e.offset, out);
+            applyParam(e.track, e.slot, tr.autoParams[size_t(e.note)], x, sound, midi, e.offset, out, e.curve);
         } else if (e.note == mt::SeqEvent::kParamCutoff || e.note == mt::SeqEvent::kParamReso) {
             const auto& snd = e.slot >= 0 && e.slot < mt::kBankSlots ? s.bank[size_t(e.slot)] : tr.own;
             const auto* spec = maxdesk::synth::engine(snd.engine);
             if (!spec) return;
             for (const auto& id : e.note == mt::SeqEvent::kParamCutoff ? kCutoffIds : kResoIds)
-                if (spec->index(id) >= 0) { applyParam(e.track, e.slot, id, e.velocity, x, sound, midi, e.offset, out); break; }
+                if (spec->index(id) >= 0) { applyParam(e.track, e.slot, id, x, sound, midi, e.offset, out); break; }
         }
         return;
     }
@@ -350,16 +499,23 @@ void MaxTrackerProcessor::applyEvent(const mt::SeqEvent& e, bool sound, bool mid
     }
 }
 
-void MaxTrackerProcessor::liveMidi(const juce::MidiMessage& m, bool sound) {
+void MaxTrackerProcessor::liveMidi(const juce::MidiMessage& m, bool sound, juce::MidiBuffer& out, int offset) {
     const auto& s = *song_;
     const int sel = juce::jlimit(0, juce::jmax(0, s.trackCount() - 1), selectedTrack.load());
     const int ch = juce::jlimit(1, 16, m.getChannel()) - 1;
+    if (m.isNoteOn() && recordArmed.load()) {
+        int s1, n1, s2, n2;
+        recFifo_.prepareToWrite(1, s1, n1, s2, n2);
+        if (n1 > 0) { recNotes_[size_t(s1)] = {m.getNoteNumber(), m.getVelocity()}; recFifo_.finishedWrite(1); }
+    }
+    // the cursor's track plays an external instrument: what you play goes to it, on the track's channel
+    if (s.trackCount() > 0 && s.tracks[size_t(sel)].ext.enabled && m.getChannel() > 0) {
+        auto fwd = m;
+        fwd.setChannel(juce::jlimit(1, 16, s.tracks[size_t(sel)].midiChannel));
+        out.addEvent(fwd, offset);
+        return;
+    }
     if (m.isNoteOn()) {
-        if (recordArmed.load()) {
-            int s1, n1, s2, n2;
-            recFifo_.prepareToWrite(1, s1, n1, s2, n2);
-            if (n1 > 0) { recNotes_[size_t(s1)] = {m.getNoteNumber(), m.getVelocity()}; recFifo_.finishedWrite(1); }
-        }
         if (!sound || s.trackCount() == 0) return;
         const int di = s.tracks[size_t(sel)].defaultInst;
         const int slot = di >= 1 && di <= mt::kBankSlots ? di - 1 : -1;
@@ -405,6 +561,7 @@ void MaxTrackerProcessor::render(int from, int to, juce::AudioBuffer<float>& buf
     float* mainR = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
     if (!mainL) return;
     for (int t = 0; t < s.trackCount() && t < mt::kMaxTracks; ++t) {
+        if (s.tracks[size_t(t)].ext.enabled) continue;  // an external instrument makes the sound
         auto& st = rack_->strips[size_t(t)];
         if (!st.own) {
             bool any = false;
@@ -509,11 +666,22 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             for (auto& ins : st.slots)
                 if (ins) ins->allNotesOff();
         }
-        if (midiToo)
-            for (const auto& tr : s.tracks) midi.addEvent(juce::MidiMessage::allNotesOff(juce::jlimit(1, 16, tr.midiChannel)), 0);
+        for (const auto& tr : s.tracks)
+            if (midiToo || tr.ext.enabled) midi.addEvent(juce::MidiMessage::allNotesOff(juce::jlimit(1, 16, tr.midiChannel)), 0);
         for (auto& c : live_) c.fill({});
     }
     lastMode_ = mode;
+
+    // playback starts: external instruments get their bank / program, curves send their first value again
+    if (playing && !wasPlaying_) {
+        curveDedupe_.reset();
+        for (const auto& tr : s.tracks) {
+            mt::MidiBytes m[2];
+            const int k = mt::startMidi(tr, m);
+            for (int i = 0; i < k; ++i) midi.addEvent(m[i].b, m[i].len, 0);
+        }
+    }
+    wasPlaying_ = playing;
 
     seq_.process(s, playing, stepPos, sps, n, events_);
 
@@ -524,7 +692,17 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         autoLast_[size_t(i)] = v;
         const int t = i / mt::kAutoLanes, k = i % mt::kAutoLanes;
         if (t >= s.trackCount() || k >= int(s.tracks[size_t(t)].autoParams.size())) continue;
-        applyParam(t, s.trackSlot(t), s.tracks[size_t(t)].autoParams[size_t(k)], juce::roundToInt(v * 127.f), double(v), sound, sendMidi, 0, midi);
+        applyParam(t, s.trackSlot(t), s.tracks[size_t(t)].autoParams[size_t(k)], double(v), sound, sendMidi, 0, midi);
+    }
+
+    // external parameters moved in the editor
+    {
+        int s1, n1, s2, n2;
+        extFifo_.prepareToRead(extFifo_.getNumReady(), s1, n1, s2, n2);
+        auto send = [&](const ExtSend& x) { applyParam(x.track, -1, mt::extParamId(x.index), double(x.norm), false, true, 0, midi); };
+        for (int i = 0; i < n1; ++i) send(extSends_[size_t(s1 + i)]);
+        for (int i = 0; i < n2; ++i) send(extSends_[size_t(s2 + i)]);
+        extFifo_.finishedRead(n1 + n2);
     }
 
     // editor auditions (block start) and their note-offs
@@ -577,8 +755,11 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             ++ei;
         } else if (mi != in.end()) {
             const auto msg = (*mi).getMessage();
-            liveMidi(msg, sound);
-            if (thru) midi.addEvent(msg, juce::jlimit(0, n - 1, (*mi).samplePosition));
+            const int at = juce::jlimit(0, n - 1, (*mi).samplePosition);
+            const int selT = juce::jlimit(0, juce::jmax(0, s.trackCount() - 1), selectedTrack.load());
+            const bool toExt = s.trackCount() > 0 && s.tracks[size_t(selT)].ext.enabled && msg.getChannel() > 0;
+            liveMidi(msg, sound, midi, at);
+            if (thru && !toExt) midi.addEvent(msg, at);
             ++mi;
         }
     }
@@ -613,6 +794,7 @@ void MaxTrackerProcessor::getStateInformation(juce::MemoryBlock& dest) {
     x.setAttribute("master", double(masterParam_->get()));
     x.setAttribute("midiThru", thruParam_->get() ? 1 : 0);
     x.setAttribute("selectedTrack", selectedTrack.load());
+    x.setAttribute("bridgeId", bridgeParam_->get());
     x.createNewChildElement("SONG")->addTextElement(packed.getMemoryBlock().toBase64Encoding());
     copyXmlToBinary(x, dest);
 }
@@ -643,6 +825,7 @@ void MaxTrackerProcessor::setStateInformation(const void* data, int size) {
     setParam(masterParam_, float(x->getDoubleAttribute("master", 0.0)));
     setParam(thruParam_, float(x->getIntAttribute("midiThru", 1)));
     selectedTrack.store(x->getIntAttribute("selectedTrack", 0));
+    if (const int id = x->getIntAttribute("bridgeId", 0); id > 0 && id != bridgeIdClaimed_) claimBridgeId(id);
 }
 
 juce::AudioProcessorEditor* MaxTrackerProcessor::createEditor() { return new MaxTrackerEditor(*this); }

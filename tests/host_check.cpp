@@ -337,6 +337,94 @@ int main(int argc, char** argv) {
         CHECK(ccs >= 1, "the lane's value didn't go out as a CC in MIDI OUT mode");
     }
 
+    // ---- 1.2: driving an external instrument (the plug-in after MAX Tracker) ----
+    {
+        // one external track on MIDI channel 3: notes on steps 0 and 4, program 8 (7), lane A1 = CC 20 with a ramp curve
+        const juce::String ext = R"({"format":"maxtracker-project","version":2,"bpm":120,"playMode":"pattern",)"
+            R"("patterns":[{"tracks":[[{"note":"C-4","vol":100},{},{},{},{"note":"G-4"},{},{},{},{},{},{},{},{},{},{},{}]],)"
+            R"("plugin":{"curves":[{"track":0,"lane":0,"points":[[0,0],[16,1]]}]}}],"song":[0],)"
+            R"("tracks":[{"name":"EXT","engine":"maxsynth","plugin":{"midiChannel":3,"autoLanes":["ext:0"],)"
+            R"("external":{"enabled":true,"fxName":"Some Synth","program":7,"params":[{"name":"Cut","kind":"CC","number":20}]}}}]})";
+        auto st = stateFor(ext, 0);  // MODE: SYNTHS: an external track sends MIDI anyway
+        plug->setStateInformation(st.getData(), int(st.getSize()));
+        for (int i = 0; i < 5; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        head.playing = true; head.ppq = 0; head.bpm = 120;
+        auto o = run(*plug, head, 1.98, sr, block);
+        head.playing = false;
+        run(*plug, head, 0.2, sr, block);
+        int ons = 0, onsCh3 = 0, pc = -1, ccs = 0, repeats = 0, lastCc = -1, ccDown = 0;
+        long long pcAt = -1;
+        for (auto& e : o.midi) {
+            if (e.m.isNoteOn()) { ++ons; onsCh3 += e.m.getChannel() == 3; }
+            if (e.m.isProgramChange() && e.m.getChannel() == 3) { pc = e.m.getProgramChangeNumber(); pcAt = e.t; }
+            if (e.m.isController() && e.m.getControllerNumber() == 20 && e.m.getChannel() == 3) {
+                ++ccs;
+                if (e.m.getControllerValue() == lastCc) ++repeats;
+                if (e.m.getControllerValue() < lastCc) ++ccDown;
+                lastCc = e.m.getControllerValue();
+            }
+        }
+        std::printf("external track in SYNTHS mode: %d notes (%d on ch 3), program %d at %lld, %d CC20 (last %d), peak %.6f\n", ons, onsCh3, pc, pcAt, ccs,
+                    lastCc, o.peak);
+        CHECK(ons == 2 && onsCh3 == 2, "external notes: %d (%d on channel 3)", ons, onsCh3);
+        CHECK(pc == 7 && pcAt == 0, "program change %d at %lld", pc, pcAt);
+        CHECK(ccs >= 100 && ccs <= 128 && repeats == 0 && ccDown == 0 && lastCc >= 124, "curve CCs: %d, %d repeats, %d down, last %d", ccs, repeats,
+              ccDown, lastCc);
+        CHECK(o.peak < 1e-6, "an external track made sound in the plugin: %f", o.peak);
+        // live input goes to the external track's channel
+        auto live = run(*plug, head, 0.05, sr, block, 0, {{0, juce::MidiMessage::noteOn(1, 64, (juce::uint8)90)}, {1000, juce::MidiMessage::noteOff(1, 64)}});
+        int liveCh3 = 0;
+        for (auto& e : live.midi)
+            if (e.m.isNoteOnOrOff() && e.m.getChannel() == 3 && e.m.getNoteNumber() == 64) ++liveCh3;
+        CHECK(liveCh3 == 2, "live notes forwarded to channel 3: %d of 2", liveCh3);
+        juce::AudioProcessorParameter* a1 = nullptr;
+        for (auto* x : plug->getParameters())
+            if (x->getName(64).startsWithIgnoreCase("T01 A1")) a1 = x;
+        CHECK(a1 && a1->getName(64) == "T01 A1 CUT", "lane name: %s", a1 ? a1->getName(64).toRawUTF8() : "-");
+        // the lane's host parameter drives the external parameter too
+        if (a1) {
+            a1->setValueNotifyingHost(0.5f);
+            auto h = run(*plug, head, 0.02, sr, block);
+            int v = -1;
+            for (auto& e : h.midi)
+                if (e.m.isController() && e.m.getControllerNumber() == 20) v = e.m.getControllerValue();
+            CHECK(v == 64, "T01 A1 at 0.5 sent CC20 = %d", v);
+        }
+    }
+
+    // ---- 1.2: the bridge (Control Hub scripts) ----
+    {
+        juce::AudioProcessorParameter* idp = nullptr;
+        for (auto* x : plug->getParameters())
+            if (x->getName(64) == "BRIDGE ID") idp = x;
+        CHECK(idp != nullptr, "no BRIDGE ID parameter");
+        if (idp) {
+            const auto id = idp->getText(idp->getValue(), 32);
+            std::printf("bridge id: %s\n", id.toRawUTF8());
+            CHECK(id.startsWith("MT-") && id.length() == 9, "bridge id text %s", id.toRawUTF8());
+            CHECK(!idp->isAutomatable(), "BRIDGE ID is automatable");
+            const auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MAX Tracker/Bridge");
+            dir.createDirectory();
+            const auto cmd = dir.getChildFile(id + ".cmd.json");
+            cmd.replaceWithText(R"({"seq":77,"commands":[{"cmd":"layout","layout":"multi","tracks":4,"mode":"MIDI OUT"},)"
+                                R"({"cmd":"track","track":2,"name":"BASS","external":{"fxName":"Bass synth","params":["Cutoff","Drive"]},"lanesForParams":true}]})");
+            juce::var state;
+            for (int i = 0; i < 60; ++i) {
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                state = juce::JSON::parse(dir.getChildFile(id + ".json"));
+                if (!cmd.existsAsFile() && int(state["lastCommand"]["seq"]) == 77) break;
+            }
+            CHECK(!cmd.existsAsFile(), "the command file wasn't picked up");
+            CHECK(int(state["lastCommand"]["seq"]) == 77 && bool(state["lastCommand"]["ok"]), "state file: %s", juce::JSON::toString(state["lastCommand"]).toRawUTF8());
+            CHECK(state["tracks"].size() == 4 && state["tracks"][1]["name"].toString() == "BASS" && int(state["tracks"][1]["midiChannel"]) == 2,
+                  "tracks in the state file");
+            CHECK(state["tracks"][1]["lanes"].size() == 2 && state["tracks"][1]["lanes"][0]["hostParam"].toString() == "T02 A1" &&
+                      int(state["tracks"][1]["lanes"][0]["number"]) == 3,
+                  "lanes in the state file: %s", juce::JSON::toString(state["tracks"][1]["lanes"]).toRawUTF8());
+            if (auto* m = param(*plug, "MODE")) CHECK(juce::roundToInt(m->getValue() * 2) == 1, "MODE after the bridge: %f", m->getValue());
+        }
+    }
+
     // ---- editor ----
     if (argc > 3) {
         std::unique_ptr<juce::AudioProcessorEditor> ed(plug->createEditorIfNeeded());
