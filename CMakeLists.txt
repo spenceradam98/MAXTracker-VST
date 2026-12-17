@@ -106,7 +106,7 @@ juce_add_plugin(MAXTracker
 
 target_sources(MAXTracker PRIVATE
   plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/Theme.cpp)
-target_include_directories(MAXTracker PRIVATE plugin)
+target_include_directories(MAXTracker PRIVATE plugin themes)
 target_compile_definitions(MAXTracker PRIVATE
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_DISPLAY_SPLASH_SCREEN=0
   JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1 JUCE_USE_MP3AUDIOFORMAT=0)
@@ -127,7 +127,7 @@ if(MAX_BUILD_HOST_CHECK)
   juce_add_console_app(max_editor_shot PRODUCT_NAME "max_editor_shot")
   target_sources(max_editor_shot PRIVATE tests/editor_shot.cpp
     plugin/PluginProcessor.cpp plugin/PluginEditor.cpp plugin/PatternGrid.cpp plugin/SoundPanel.cpp plugin/Theme.cpp)
-  target_include_directories(max_editor_shot PRIVATE plugin)
+  target_include_directories(max_editor_shot PRIVATE plugin themes)
   target_compile_definitions(max_editor_shot PRIVATE JucePlugin_Name="MAX Tracker" JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1)
   target_link_libraries(max_editor_shot PRIVATE max_tracker juce::juce_audio_utils juce::juce_audio_formats

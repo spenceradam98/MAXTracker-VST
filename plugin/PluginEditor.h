@@ -23,8 +23,12 @@ private:
     void newProject();
     void editPatterns(const std::function<int(mt::Song&, int current)>& fn);  // returns the pattern to show
     void updateBar();
+    void setTheme(const juce::String& id, bool share);
+    void showThemeMenu();
 
     MaxTrackerProcessor& proc_;
+    // the shared theme is applied before the look and the child components are made, so they start in its colours
+    const bool themed_ = (theme::apply(maxthemes::sharedThemeId(theme::kDefaultTheme)), true);
     theme::LookAndFeel lnf_;
     PatternGrid grid_;
     SoundPanel panel_;
@@ -37,7 +41,9 @@ private:
     juce::TextButton newBtn_{"NEW"}, openBtn_{"OPEN"}, saveBtn_{"SAVE"};
     juce::TextButton patPrev_{"<"}, patNext_{">"}, patNew_{"NEW"}, patClone_{"CLONE"}, patDel_{"DEL"};
     juce::TextButton lenDown_{"-"}, lenUp_{"+"}, octDown_{"-"}, octUp_{"+"}, stepDown_{"-"}, stepUp_{"+"}, fx2_{"FX2"};
-    juce::TextButton orderAdd_{"+ ORDER"}, orderDel_{"- ORDER"};
+    juce::TextButton orderAdd_{"+ ORDER"}, orderDel_{"- ORDER"}, themeBtn_{"THEME"};
+    juce::Time themeStamp_;
+    int themeTicks_ = 0;
     std::unique_ptr<juce::FileChooser> chooser_;
     juce::String sticky_;
     int statusTicks_ = 0, barVersion_ = -1, lastTrack_ = -1;
