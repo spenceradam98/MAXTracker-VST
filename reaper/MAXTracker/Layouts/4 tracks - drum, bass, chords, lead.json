@@ -1,0 +1,9 @@
+{
+  "format": "maxtracker-layout", "version": 1,
+  "name": "4 tracks: drums, bass, chords, lead",
+  "about": "The tracker on its own track sends 4 MIDI channels to 4 new tracks. Load your instruments there (or set plugin / patch below) and run Link.",
+  "layout": "multi", "steps": 16, "mode": "MIDI OUT",
+  "tracks": [
+    { "name": "DRUMS" }, { "name": "BASS" }, { "name": "CHORDS" }, { "name": "LEAD" }
+  ]
+}

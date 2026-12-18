@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "curves.hpp"
 #include "nlohmann/json.hpp"
 
 namespace mt {
@@ -48,11 +49,20 @@ struct Step {
     int fx(const char* code) const;
 };
 
+using LaneCurves = std::array<Envelope, kAutoLanes>;
+
 struct Pattern {
     std::string name;
     int length = 16;
     std::vector<std::vector<Step>> tracks;  // [track][step]
+    /// Automation curves: [track][lane]. A lane with a curve plays the curve (continuously) instead of its step values.
+    std::vector<LaneCurves> curves;
     void resize(int trackCount, int len);
+    const Envelope* curve(int t, int lane) const {
+        if (t < 0 || t >= int(curves.size()) || lane < 0 || lane >= kAutoLanes) return nullptr;
+        const auto& e = curves[size_t(t)][size_t(lane)];
+        return e.empty() ? nullptr : &e;
+    }
     Step& at(int t, int s) { return tracks[size_t(t)][size_t(s)]; }
     const Step* get(int t, int s) const {
         if (t < 0 || t >= int(tracks.size()) || s < 0 || s >= int(tracks[size_t(t)].size())) return nullptr;
@@ -88,6 +98,36 @@ struct Sound {
     bool valid() const { return !engine.empty() || (bool)sample; }
 };
 
+/// One parameter of an external instrument (the plugin after MAX Tracker in the FX chain, a hardware synth...), and
+/// the MIDI message that moves it.
+struct ExtParam {
+    enum Kind : uint8_t { CC = 0, CC14, PitchBend, Aftertouch, Program, NRPN, KindCount };
+    std::string name;   // "Cutoff"
+    Kind kind = CC;
+    int number = 74;    // CC (0..119, CC14: the MSB controller 0..31) or NRPN number (0..16383)
+    int fxParam = -1;   // the target plug-in's parameter index, when a Reaper script linked it (-1 = unknown)
+};
+const char* extKindName(ExtParam::Kind k);   // "CC", "CC14", "PB", "AT", "PC", "NRPN"
+ExtParam::Kind extKindFromName(const std::string& s);
+/// The CCs handed out to a target's parameters, in order: free controllers that no synth treats specially
+/// (mod wheel, volume, pan, sustain, data entry, bank select, RPN / NRPN and the channel-mode messages are skipped).
+const std::vector<int>& extFreeCcs();
+
+/// A track that plays an external instrument: its notes and automation leave as MIDI on the track's channel
+/// in every MODE (SYNTHS too), and the track's MAX sound is silent.
+struct ExtTarget {
+    bool enabled = false;
+    std::string fxName;      // what it drives, as Reaper names it ("VST3i: Serum 2 (Xfer Records)")
+    std::string preset;      // the preset / Control Hub patch the routing script loaded (shown, and kept for re-routing)
+    int program = -1;        // program change sent when playback starts (0..127, -1 = none)
+    int bankMsb = -1;        // bank select (CC 0) sent before it (-1 = none)
+    std::vector<ExtParam> params;  // up to kMaxExtParams
+};
+constexpr int kMaxExtParams = 128;
+/// The automation-lane parameter id of external parameter i ("ext:3"), and back (-1 when `id` is not one).
+std::string extParamId(int i);
+int extParamIndex(const std::string& id);
+
 struct Track {
     std::string name;
     uint32_t colour = 0xff4ad9d9;
@@ -99,6 +139,8 @@ struct Track {
     bool hold = false;             // HOLD: a note sounds until the next note / OFF (else one step, as the app)
     bool ownOutput = false;        // instrument mode: the track plays on its own output pair instead of the main mix
     std::vector<std::string> autoParams;  // automation lanes: the parameter id each one drives on the track's sound
+                                          // ("ext:N" = external parameter N when the track plays an external instrument)
+    ExtTarget ext;                 // EXTERNAL: drive the plugin after MAX Tracker (or any MIDI instrument) instead
     nlohmann::ordered_json extra;  // the app's other track settings, untouched
 };
 
@@ -125,9 +167,13 @@ struct Song {
     int addAutoLane(int t, const std::string& paramId);
     /// Removes lane k of track t; the lanes after it move up (in every pattern).
     void removeAutoLane(int t, int k);
+    /// The name a lane shows: the knob's label, or the external parameter's name ("" = unbound).
+    std::string laneLabel(int t, int k) const;
     void addTrack();
     void removeTrack(int t);
     int addPattern(int len, int afterIndex = -1);   // returns the new index
+    /// A song laid out for one external instrument per track: `tracks` tracks on MIDI channels 1..n, each EXTERNAL.
+    static Song externalLayout(int tracks, int steps = 16);
     int clonePattern(int index);
     void removePattern(int index);
     void clampOrder();
@@ -142,6 +188,12 @@ int parseNote(const std::string& s);            // "C-4" / "C#4" / "off" / "---"
 Song songFromJson(const nlohmann::ordered_json& j, std::vector<std::string>* warnings = nullptr);
 /// Writes the project in the app's format (opens in the web app).
 nlohmann::ordered_json songToJson(const Song& s);
+
+/// Curves and external targets as they sit in the project ("plugin" sections the web app leaves alone).
+nlohmann::ordered_json envelopeToJson(const Envelope& e);  // [[x, y, tension?, hold?], ...]
+Envelope envelopeFromJson(const nlohmann::ordered_json& a, float length);
+nlohmann::ordered_json extToJson(const ExtTarget& x);
+ExtTarget extFromJson(const nlohmann::ordered_json& j);
 
 // ---- samples -------------------------------------------------------------------------------------------------------
 std::vector<uint8_t> base64Decode(const std::string& s);

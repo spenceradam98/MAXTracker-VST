@@ -66,10 +66,56 @@ private:
     int playing_ = -1, scroll_ = 0;
 };
 
+// ---- MIDI: drag the pattern (Shift: the song) out into the host as a .mid; click for a menu -------------------------
+class MaxTrackerEditor::MidiDrag : public juce::TextButton {
+public:
+    explicit MidiDrag(MaxTrackerEditor& ed) : juce::TextButton("MIDI"), ed_(ed) {
+        setTooltip("Drag this into Reaper's arrange view: the pattern on screen as a MIDI item (Shift+drag: the whole song), "
+                   "every track on its own channel with its automation as CC. Click for more.");
+        setColour(juce::TextButton::buttonColourId, theme::accent.darker(0.6f));
+    }
+    void mouseDrag(const juce::MouseEvent& e) override {
+        if (dragging_ || e.getDistanceFromDragStart() < 6) return;
+        dragging_ = true;
+        const bool song = e.mods.isShiftDown();
+        const auto f = ed_.writeMidiTemp(song);
+        if (f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()}, false, this, [this] { dragging_ = false; });
+        else dragging_ = false;
+    }
+    void mouseUp(const juce::MouseEvent& e) override {
+        if (!dragging_ && e.getDistanceFromDragStart() < 6 && contains(e.getPosition())) showMenu();
+        dragging_ = false;
+        setState(juce::Button::buttonNormal);
+    }
+
+private:
+    void showMenu() {
+        juce::PopupMenu m;
+        juce::Component::SafePointer<MaxTrackerEditor> sp(&ed_);
+        m.addSectionHeader("PRINT AS MIDI");
+        m.addItem("Save the pattern as .mid...", [sp] { if (sp) sp->saveMidi(false); });
+        m.addItem("Save the song as .mid...", [sp] { if (sp) sp->saveMidi(true); });
+        m.addSeparator();
+        m.addItem("Tip: drag this button into Reaper for a MIDI item (Shift: the song)", false, false, nullptr);
+        m.addItem("Tip: or record live: MODE MIDI OUT in a track's input FX, or the Control Hub's Print MIDI action", false, false, nullptr);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
+    }
+    MaxTrackerEditor& ed_;
+    bool dragging_ = false;
+};
+
 // ---- the window ------------------------------------------------------------------------------------------------------
-MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEditor(&p), proc_(p), grid_(p), panel_(p) {
+MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEditor(&p), proc_(p), grid_(p), panel_(p), autoBox_(p) {
     setLookAndFeel(&lnf_);
     order_ = std::make_unique<OrderStrip>(p);
+    midiDrag_ = std::make_unique<MidiDrag>(*this);
+    addAndMakeVisible(*midiDrag_);
+    autoBtn_.setTooltip("Show the AUTOMATION box: draw curves and shapes for the cursor's automation lanes");
+    autoBtn_.setColour(juce::TextButton::buttonOnColourId, theme::autoLane.darker(0.3f));
+    autoBtn_.onClick = [this] { showAutomation(!autoShown_); };
+    addAndMakeVisible(autoBtn_);
+    autoBox_.onStatus = [this](const juce::String& m) { setStatus(m); };
+    addChildComponent(autoBox_);
 
     logo_.setText("MAX TRACKER", juce::dontSendNotification);
     logo_.setFont(theme::mono(17.f, true));
@@ -106,7 +152,9 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
     rec_.onClick = [this, toggle] { proc_.recordArmed.store(!proc_.recordArmed.load()); toggle(rec_, proc_.recordArmed.load()); };
     panic_.setTooltip("All notes off");
     panic_.onClick = [this] { proc_.panic(); setStatus("All notes off"); };
-    newBtn_.onClick = [this] { newProject(); };
+    newBtn_.setTooltip("New project: an 8-track tracker with MAX synths, a 1-track tracker that drives the next plug-in, or a multi-track "
+                       "layout (one external instrument per track)");
+    newBtn_.onClick = [this] { showNewMenu(); };
     openBtn_.setTooltip("Open a MAX Tracker project (.json saved from the web app or from here)");
     openBtn_.onClick = [this] { openProject(); };
     saveBtn_.setTooltip("Save the project as MAX Tracker .json (opens in the web app too). The plugin also saves it inside your Reaper project.");
@@ -202,8 +250,8 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
 
     panel_.setTrack(proc_.selectedTrack.load());
     setResizable(true, true);
-    setResizeLimits(900, 520, 2600, 1600);
-    setSize(1180, 680);
+    setResizeLimits(1000, 560, 2600, 1600);
+    setSize(1240, 720);
     if (proc_.lastStateError.isNotEmpty()) setStatus(proc_.lastStateError, true);
     else setStatus("Keys: Z S X D C... and Q 2 W 3 E... play notes, 1 = OFF, [ ] octave, arrows / TAB move, SPACE plays. "
                    "In Reaper, tick \"Send all keyboard input to plug-in\" in the FX window's + menu.", true);
@@ -271,6 +319,17 @@ void MaxTrackerEditor::timerCallback() {
     songMode_.setToggleState(proc_.songModeParam()->get(), juce::dontSendNotification);
     rec_.setToggleState(proc_.recordArmed.load(), juce::dontSendNotification);
     updateBar();
+    if (autoShown_) {
+        const int lane = grid_.cursorLane();
+        if (grid_.cursorTrack() != autoTrack_ || grid_.shownPattern() != autoPattern_ || (lane >= 0 && lane != autoLane_)) {
+            autoTrack_ = grid_.cursorTrack();
+            autoPattern_ = grid_.shownPattern();
+            autoLane_ = lane;
+            autoBox_.setTarget(autoTrack_, autoPattern_, lane);
+        } else {
+            autoBox_.refresh();
+        }
+    }
     if (statusTicks_ > 0 && --statusTicks_ == 0) status_.setText(sticky_, juce::dontSendNotification);
 }
 
@@ -305,6 +364,76 @@ void MaxTrackerEditor::saveProject() {
                               if (!f.hasFileExtension("json")) f = f.withFileExtension("json");
                               const auto err = proc_.saveProject(f);
                               setStatus(err.isEmpty() ? "Saved " + f.getFullPathName() : err, err.isNotEmpty());
+                          });
+}
+
+void MaxTrackerEditor::showAutomation(bool on) {
+    autoShown_ = on;
+    autoBtn_.setToggleState(on, juce::dontSendNotification);
+    autoBox_.setVisible(on);
+    autoTrack_ = -1;
+    resized();
+}
+
+void MaxTrackerEditor::showNewMenu() {
+    juce::PopupMenu m;
+    juce::Component::SafePointer<MaxTrackerEditor> sp(this);
+    auto start = [sp](std::function<mt::Song()> make, int mode, juce::String what) {
+        return [sp, make, mode, what] {
+            if (!sp) return;
+            juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon, "New project", "Clear the song and start: " + what + "?", "NEW",
+                                               "CANCEL", sp.getComponent(), juce::ModalCallbackFunction::create([sp, make, mode, what](int r) {
+                                                   if (r == 0 || !sp) return;
+                                                   auto s = make();
+                                                   s.bpm = sp->proc_.currentBpm();
+                                                   sp->proc_.replaceSong(std::move(s));
+                                                   if (mode >= 0) sp->proc_.modeParam()->setValueNotifyingHost(sp->proc_.modeParam()->convertTo0to1(float(mode)));
+                                                   sp->setStatus("New: " + what, true);
+                                               }));
+        };
+    };
+    m.addSectionHeader("NEW PROJECT");
+    m.addItem("8 tracks of MAX synths", start([] { return mt::Song::blank(8, 16); }, -1, "8 tracks of MAX synths"));
+    m.addItem("1-track tracker: drives the plug-in after it", start([] { return mt::Song::externalLayout(1, 16); }, -1,
+                                                                    "a 1-track tracker for the plug-in after MAX Tracker (MIDI channel 1)"));
+    juce::PopupMenu multi;
+    for (int n : {2, 4, 6, 8, 12, 16})
+        multi.addItem(juce::String(n) + " tracks (MIDI channels 1-" + juce::String(n) + ")",
+                      start([n] { return mt::Song::externalLayout(n, 16); }, 1,
+                            juce::String(n) + " tracks, each driving an instrument on its own MIDI channel (MODE: MIDI OUT)"));
+    m.addSubMenu("Multi-track: one external instrument per track", multi);
+    m.addSeparator();
+    m.addItem("Tip: the Control Hub's MAX Tracker actions build the Reaper tracks, routing and presets for these", false, false, nullptr);
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&newBtn_));
+}
+
+juce::File MaxTrackerEditor::writeMidiTemp(bool song) {
+    mt::MidiExportOptions o;
+    o.song = song;
+    o.pattern = grid_.shownPattern();
+    const auto bytes = proc_.exportMidi(o);
+    auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("MAX Tracker MIDI");
+    dir.createDirectory();
+    const auto f = dir.getChildFile(song ? "MAX Tracker song.mid" : "MAX Tracker pattern " + juce::String(o.pattern + 1).paddedLeft('0', 2) + ".mid");
+    if (!f.replaceWithData(bytes.data(), bytes.size())) { setStatus("Couldn't write " + f.getFullPathName(), true); return {}; }
+    setStatus("Dragging " + f.getFileName() + ": drop it on a Reaper track");
+    return f;
+}
+
+void MaxTrackerEditor::saveMidi(bool song) {
+    chooser_ = std::make_unique<juce::FileChooser>(song ? "Save the song as MIDI" : "Save the pattern as MIDI", juce::File(), "*.mid");
+    chooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles |
+                              juce::FileBrowserComponent::warnAboutOverwriting,
+                          [this, song](const juce::FileChooser& fc) {
+                              auto f = fc.getResult();
+                              if (f == juce::File()) return;
+                              if (!f.hasFileExtension("mid")) f = f.withFileExtension("mid");
+                              mt::MidiExportOptions o;
+                              o.song = song;
+                              o.pattern = grid_.shownPattern();
+                              const auto bytes = proc_.exportMidi(o);
+                              const bool ok = f.replaceWithData(bytes.data(), bytes.size());
+                              setStatus(ok ? "Saved " + f.getFullPathName() : "Couldn't write " + f.getFullPathName(), !ok);
                           });
 }
 
@@ -348,6 +477,8 @@ void MaxTrackerEditor::resized() {
     openBtn_.setBounds(top.removeFromRight(56));
     top.removeFromRight(4);
     newBtn_.setBounds(top.removeFromRight(50));
+    top.removeFromRight(4);
+    midiDrag_->setBounds(top.removeFromRight(52));
     top.removeFromRight(10);
     panic_.setBounds(top.removeFromRight(60));
 
@@ -374,6 +505,8 @@ void MaxTrackerEditor::resized() {
     stepUp_.setBounds(bar.removeFromLeft(20));
     bar.removeFromLeft(4);
     fx2_.setBounds(bar.removeFromLeft(40));
+    bar.removeFromLeft(4);
+    autoBtn_.setBounds(bar.removeFromLeft(92));
     bar.removeFromLeft(12);
     orderAdd_.setBounds(bar.removeFromLeft(66));
     orderDel_.setBounds(bar.removeFromLeft(66));
@@ -382,5 +515,6 @@ void MaxTrackerEditor::resized() {
 
     status_.setBounds(r.removeFromBottom(22).reduced(8, 0));
     panel_.setBounds(r.removeFromRight(320));
+    if (autoShown_) autoBox_.setBounds(r.removeFromBottom(juce::jlimit(150, 280, r.getHeight() * 2 / 5)));
     grid_.setBounds(r);
 }

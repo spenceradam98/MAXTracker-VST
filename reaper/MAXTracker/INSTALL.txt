@@ -1,0 +1,27 @@
+MAX Tracker for REAPER - install (Mac; same steps on Windows)
+
+1. Install the MAX Tracker plug-in (1.2 or newer) and let REAPER scan it
+   (Options > Preferences > Plug-ins > VST > Re-scan).
+2. In REAPER: Options > Show REAPER resource path in Finder. Open the Scripts
+   folder and drop this whole MAXTracker folder in, next to ControlHub.
+3. Actions > Show action list > New action > Load ReaScript..., go to
+   Scripts/MAXTracker and select all the "MAX Tracker - ..." .lua files
+   (not MAXTracker_lib.lua or MAXTracker_page.lua).
+4. With the Control Hub installed, MAX Tracker shows in the Keys & MIDI bank
+   (and as a page) once the hub's catalog lists it; see the hub's notes.
+
+Use
+- 1 track: select a track with your synth, run "Set up 1-track tracker".
+  MAX Tracker goes first; the synth's first 16 parameters are linked to
+  tracker CCs and get automation lanes. Draw curves in the AUTOMATION box.
+- Many tracks: run "Route to new tracks", or select the tracker's track then
+  your instrument tracks and run "Route to selected tracks", or pick a layout
+  with "Apply layout". Each tracker track plays its own REAPER track.
+- Print: "Print MIDI" arms the tracker's track to record MIDI output; press
+  Record. Or drag the MIDI button in the plug-in into the arrange view.
+
+How it talks to the plug-in: the plug-in's BRIDGE ID parameter names a pair
+of small files in ~/Library/Application Support/MAX Tracker/Bridge (Windows:
+%APPDATA%\MAX Tracker\Bridge). REAPER's audio must be running for the
+plug-in to pick up commands.
+Needs REAPER 6.40 or newer; parameter links need REAPER 7. No SWS or ReaImGui.

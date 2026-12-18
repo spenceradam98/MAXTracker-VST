@@ -7,6 +7,8 @@
 #include <memory>
 #include <vector>
 
+#include "bridge.hpp"
+#include "midimap.hpp"
 #include "rack.hpp"
 #include "sequencer.hpp"
 #include "song.hpp"
@@ -60,6 +62,21 @@ public:
     void syncAutoParam(int track, int lane, double norm);
     juce::String autoParamName(int index) const;
 
+    // ---- the bridge to Reaper scripts (Control Hub) ----
+    /// "MT-123456": the BRIDGE ID host parameter's text; scripts find this instance's files by it.
+    juce::String bridgeId() const;
+    static juce::File bridgeFolder();
+    /// Applies a bridge command now (what the script's command file does). Returns the result.
+    mt::BridgeResult runBridgeCommand(const nlohmann::ordered_json& cmd);
+    void writeBridgeState();
+
+    /// The editor moved an external parameter's slider: its MIDI goes out now (every mode), and its lane's host
+    /// parameter follows if a lane drives it.
+    void sendExternalParam(int track, int extIndex, double norm);
+
+    // ---- MIDI export (drag a pattern / the song into the host) ----
+    std::vector<uint8_t> exportMidi(const mt::MidiExportOptions& o) const;
+
     juce::AudioParameterChoice* modeParam() const { return modeParam_; }
     juce::AudioParameterBool* followParam() const { return followParam_; }
     juce::AudioParameterBool* songModeParam() const { return songModeParam_; }
@@ -96,11 +113,15 @@ private:
     void rebuildRack();
     void render(int from, int to, juce::AudioBuffer<float>& buffer);
     void applyEvent(const mt::SeqEvent& e, bool sound, bool midi, juce::MidiBuffer& out);
-    void liveMidi(const juce::MidiMessage& m, bool sound);
-    void applyParam(int track, int slot, const std::string& id, int value7, double norm, bool sound, bool midi, int offset, juce::MidiBuffer& out);
+    void liveMidi(const juce::MidiMessage& m, bool sound, juce::MidiBuffer& out, int offset);
+    void applyParam(int track, int slot, const std::string& id, double norm, bool sound, bool midi, int offset, juce::MidiBuffer& out,
+                    bool fromCurve = false);
     void updateAutoNames();  // message thread: the host parameters take their lanes' names
     class AutoParam;
-
+    class BridgeParam;
+    class BridgeTimer;
+    void pollBridge();
+    void claimBridgeId(int id);
     mutable juce::SpinLock lock_;
     juce::CriticalSection buildLock_;  // one rack build at a time (editor edits, host prepareToPlay, state restore)
     std::unique_ptr<mt::Song> song_;
@@ -115,6 +136,13 @@ private:
     juce::AudioParameterInt* patternParam_ = nullptr;
     juce::AudioParameterFloat* masterParam_ = nullptr;
     juce::AudioParameterBool* thruParam_ = nullptr;
+    juce::AudioParameterInt* bridgeParam_ = nullptr;
+    std::unique_ptr<BridgeTimer> bridgeTimer_;
+    int bridgeIdClaimed_ = 0;
+    int bridgeWrittenVersion_ = -1, bridgeWrittenMode_ = -1;
+    mt::BridgeInfo bridgeInfo_;
+    mt::CurveDedupe curveDedupe_;
+    bool wasPlaying_ = false;
     std::array<juce::AudioParameterFloat*, kHostAutoParams> autoParams_{};
     std::array<float, kHostAutoParams> autoLast_{};
     juce::StringArray autoNames_;
@@ -140,6 +168,9 @@ private:
     std::array<Preview, 64> previews_{};
     struct PreviewOff { int track, slot, note; int samplesLeft; };
     std::vector<PreviewOff> previewOffs_;
+    struct ExtSend { int track, index; float norm; };
+    juce::AbstractFifo extFifo_{256};
+    std::array<ExtSend, 256> extSends_{};
     // recorded notes (audio → editor)
     juce::AbstractFifo recFifo_{256};
     std::array<std::pair<int, int>, 256> recNotes_{};

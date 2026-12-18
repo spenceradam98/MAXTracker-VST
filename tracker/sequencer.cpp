@@ -12,7 +12,10 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 int retrigCount(int v) { return std::max(2, std::min(16, int(std::lround(2 + (std::max(0, std::min(127, v)) / 127.0) * 14)))); }
 }  // namespace
 
-Sequencer::Sequencer() : rng_(0x4d415854u) { reserve(); }
+Sequencer::Sequencer() : rng_(0x4d415854u) {
+    reserve();
+    for (auto& t : curveLast_) t.fill(-1.f);
+}
 
 void Sequencer::reserve() {
     pending_.reserve(4096);
@@ -142,7 +145,7 @@ void Sequencer::fireStep(const Song& s, long long abs) {
             queue(t0, e);
         };
         for (int k = 0; k < kAutoLanes && k < int(tr.autoParams.size()); ++k)
-            if (x.au[size_t(k)] >= 0 && !tr.autoParams[size_t(k)].empty()) param(k, s.trackSlot(t), x.au[size_t(k)]);
+            if (x.au[size_t(k)] >= 0 && !tr.autoParams[size_t(k)].empty() && !pat.curve(t, k)) param(k, s.trackSlot(t), x.au[size_t(k)]);
         {
             const int ins = x.inst >= 1 ? x.inst : tr.defaultInst;
             const int slot = ins >= 1 && ins <= kBankSlots ? ins - 1 : -1;
@@ -208,6 +211,49 @@ void Sequencer::fireStep(const Song& s, long long abs) {
     }
 }
 
+// The automation curves of the pattern(s) under [pos, end): a Param event at each curve point grid line where the
+// value moved (by more than about 1/2000 of the range).
+void Sequencer::curves(const Song& s, double pos, double end) {
+    bool any = false;
+    for (const auto& p : s.patterns) {
+        for (const auto& tc : p.curves)
+            for (const auto& e : tc) any = any || !e.empty();
+        if (any) break;
+    }
+    if (!any) return;
+    const long long m0 = (long long)std::ceil(std::max(0.0, pos) * kCurveRes - 1e-6);
+    for (long long m = m0; double(m) < end * kCurveRes - 1e-6; ++m) {
+        const double g = double(m) / kCurveRes;
+        const long long abs = (long long)std::floor(g + 1e-9);
+        int p, st, oi;
+        locate(s, abs, p, st, oi);
+        if (p < 0 || p >= int(s.patterns.size())) continue;
+        const Pattern& pat = s.patterns[size_t(p)];
+        const double x = st + (g - double(abs));
+        for (int t = 0; t < s.trackCount() && t < kMaxTracks; ++t) {
+            const auto& ap = s.tracks[size_t(t)].autoParams;
+            for (int k = 0; k < kAutoLanes && k < int(ap.size()); ++k) {
+                if (ap[size_t(k)].empty()) continue;
+                const Envelope* e = pat.curve(t, k);
+                if (!e) continue;
+                const float v = e->at(x);
+                float& last = curveLast_[size_t(t)][size_t(k)];
+                if (last >= 0 && std::abs(v - last) < 1.f / 2048.f) continue;
+                last = v;
+                SeqEvent ev;
+                ev.type = SeqEvent::Param;
+                ev.track = t;
+                ev.slot = s.trackSlot(t);
+                ev.note = k;
+                ev.velocity = std::max(0, std::min(127, int(std::lround(v * 127.0))));
+                ev.norm = v;
+                ev.curve = true;
+                queue(g, ev);
+            }
+        }
+    }
+}
+
 void Sequencer::allNotesOff(std::vector<SeqEvent>& out, int offset) {
     for (size_t i = 0; i < active_.size(); ++i) {
         const auto& a = active_[i];
@@ -240,6 +286,7 @@ void Sequencer::process(const Song& s, bool playing, double pos, double sps, int
     if (jump) {
         if (!active_.empty() || !pending_.empty()) allNotesOff(out, 0);
         lastFired_ = (long long)std::ceil(pos - 1e-7) - 1;
+        for (auto& t : curveLast_) t.fill(-1.f);
     }
     wasPlaying_ = true;
     expected_ = end;
@@ -249,6 +296,7 @@ void Sequencer::process(const Song& s, bool playing, double pos, double sps, int
         if (k < 0) continue;
         fireStep(s, k);
     }
+    curves(s, pos, end);
 
     // dispatch what falls inside this block
     sortBuf_.clear();

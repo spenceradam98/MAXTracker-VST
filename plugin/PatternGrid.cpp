@@ -204,8 +204,14 @@ void PatternGrid::refresh() {
                 ti.defaultInst = tr.defaultInst;
                 const auto& snd = s.trackSound(t);
                 ti.sound = (tr.defaultInst >= 1 ? juce::String(tr.defaultInst).paddedLeft('0', 2) + " " : juce::String()) + util::soundLabel(snd);
-                const auto* spec = snd.isSynthEngine() ? syn::engine(snd.engine) : nullptr;
+                const auto* spec = !tr.ext.enabled && snd.isSynthEngine() ? syn::engine(snd.engine) : nullptr;
                 if (spec) ti.engine = snd.engine;
+                ti.ext = tr.ext.enabled;
+                if (ti.ext) {
+                    ti.sound = "EXT > " + (tr.ext.fxName.empty() ? juce::String("NEXT PLUG-IN") : util::utf8(tr.ext.fxName).toUpperCase()) +
+                               " (CH " + juce::String(tr.midiChannel) + ")";
+                    for (const auto& ep : tr.ext.params) ti.extNames.push_back(ep.name);
+                }
                 for (size_t k = 0; k < tr.autoParams.size() && k < size_t(mt::kAutoLanes); ++k) {
                     Lane l;
                     l.id = tr.autoParams[k];
@@ -217,10 +223,21 @@ void PatternGrid::refresh() {
                         l.tip = "A" + juce::String(int(k) + 1) + ": " + l.label + " on " + util::engineLabel(snd.engine) +
                                 (tr.defaultInst >= 1 ? " (slot " + juce::String(tr.defaultInst).paddedLeft('0', 2) + ")" : juce::String(" (track sound)")) +
                                 ". Values 000-127 sweep its range. Also " + host + ". Right-click for more.";
+                    } else if (const int ei = mt::extParamIndex(l.id); ei >= 0 && tr.ext.enabled) {
+                        l.label = util::utf8(s.laneLabel(t, int(k))).toUpperCase();
+                        const auto& ep = ei < int(tr.ext.params.size()) ? tr.ext.params[size_t(ei)] : mt::ExtParam{};
+                        l.tip = "A" + juce::String(int(k) + 1) + ": " + l.label + " on " + util::utf8(tr.ext.fxName.empty() ? "the next plug-in" : tr.ext.fxName) +
+                                " (" + mt::extKindName(ep.kind) + (ep.kind == mt::ExtParam::CC || ep.kind == mt::ExtParam::CC14 || ep.kind == mt::ExtParam::NRPN
+                                                                      ? " " + juce::String(ep.number) : juce::String()) +
+                                " on channel " + juce::String(tr.midiChannel) + "). Values 000-127 sweep it. Also " + host + ".";
                     } else {
                         l.label = l.id.empty() ? juce::String("--") : util::utf8(l.id).toUpperCase();
                         l.tip = "A" + juce::String(int(k) + 1) + ": " + (l.id.empty() ? juce::String("no parameter") : l.label + " is not a parameter of this sound") +
                                 ". Right-click the lane name to pick one.";
+                    }
+                    if (pat_.curve(t, int(k))) {
+                        l.label << "~";
+                        l.tip << " A curve plays on this lane in this pattern (AUTOMATION box); its step values are ignored.";
                     }
                     ti.lanes.push_back(l);
                 }
@@ -953,6 +970,7 @@ void PatternGrid::pasteTrackSettings(int t) {
         d.hold = src.hold;
         d.ownOutput = src.ownOutput;
         d.autoParams = src.autoParams;
+        d.ext = src.ext;
     }, true);
     if (onTrackChanged) onTrackChanged();
     refresh();
@@ -961,10 +979,22 @@ void PatternGrid::pasteTrackSettings(int t) {
 
 void PatternGrid::addParamItems(juce::PopupMenu& m, int t, const std::function<void(const std::string&)>& pick, const std::string& current) {
     if (t < 0 || t >= int(tracks_.size())) return;
-    const auto* spec = syn::engine(tracks_[size_t(t)].engine);
-    if (!spec) { m.addItem("(this track's sound has no parameters)", false, false, nullptr); return; }
     std::vector<std::string> bound;
     for (const auto& l : tracks_[size_t(t)].lanes) bound.push_back(l.id);
+    if (tracks_[size_t(t)].ext) {
+        const auto& names = tracks_[size_t(t)].extNames;
+        if (names.empty()) { m.addItem("(add the instrument's parameters in the side panel)", false, false, nullptr); return; }
+        for (int i = 0; i < int(names.size()); ++i) {
+            const std::string id = mt::extParamId(i);
+            const bool isBound = std::find(bound.begin(), bound.end(), id) != bound.end();
+            const bool isCurrent = id == current;
+            m.addItem(names[size_t(i)].empty() ? "EXT " + juce::String(i + 1) : util::utf8(names[size_t(i)]).toUpperCase(), !isBound || isCurrent,
+                      isBound || isCurrent, [pick, id] { pick(id); });
+        }
+        return;
+    }
+    const auto* spec = syn::engine(tracks_[size_t(t)].engine);
+    if (!spec) { m.addItem("(this track's sound has no parameters)", false, false, nullptr); return; }
     std::vector<bool> placed(spec->params.size(), false);
     auto item = [&](juce::PopupMenu& sub, int i) {
         const auto& p = spec->params[size_t(i)];

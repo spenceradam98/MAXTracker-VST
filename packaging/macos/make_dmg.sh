@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 VERSION="${1:-}"
 # not a version (a branch name, or nothing): the one in CMakeLists.txt
-[[ "$VERSION" =~ ^[0-9] ]] || VERSION="$(sed -nE 's/^project\(MaxTrackerVST VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]] || VERSION="$(sed -nE 's/^project\(MaxTrackerVST VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
 ART="build/MAXTracker_artefacts/Release"
 VST3="$ART/VST3/MAX Tracker.vst3"
 AU="$ART/AU/MAX Tracker.component"
