@@ -160,10 +160,13 @@ In Reaper, tick **Send all keyboard input to plug-in** in the FX window's **+** 
 
 ## Install
 - **macOS 11 Big Sur or newer, Intel or Apple Silicon** (a 2014 MacBook Pro is fine): `MAX-Tracker-<version>-macOS.dmg`
-  from the [Releases](../../releases) page. Open it, right-click **Install MAX Tracker.pkg** > **Open** (it isn't notarised
+  from the [latest release](../../releases/latest) (every merge to main updates the release for its version). Open it, right-click **Install MAX Tracker.pkg** > **Open** (it isn't notarised
   by Apple). Installs the VST3 and AU into `/Library/Audio/Plug-Ins` and the app into Applications.
 - **Windows 10/11 64-bit**: `MAX-Tracker-<version>-Windows-Setup.exe`. Installs the VST3 into
   `C:\Program Files\Common Files\VST3` and the app in the Start menu.
+- **Linux x86-64**: `MAX-Tracker-<version>-Linux.tar.gz`: copy `MAX Tracker.vst3` into `~/.vst3`; the standalone app
+  is next to it.
+- **Reaper / Control Hub scripts**: `MAX-Tracker-Reaper-pack.zip` (see "Reaper and the Control Hub" above).
 - Then in Reaper: **Options > Preferences > Plug-ins > VST > Re-scan**. It is listed as *VST3i: MAX Tracker (MAX Audio)*.
 
 ## Build it yourself

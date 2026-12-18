@@ -1,6 +1,7 @@
-# Builds MAX Tracker for macOS (one .dmg: macOS 11+, Intel + Apple Silicon) and Windows (one Setup .exe), tests both,
-# and attaches them to a GitHub release when a tag like v1.0.0 is pushed. Runs on every push too (the installers are
-# then under the run's Artifacts), and by hand from the Actions tab.
+# Builds MAX Tracker for macOS (one .dmg: macOS 11+, Intel + Apple Silicon), Windows (one Setup .exe) and Linux (VST3
+# + standalone .tar.gz), tests all three, and publishes them as the GitHub release v<version> (the version in
+# CMakeLists.txt) on every push to main, or on a pushed tag like v1.2.0. Pull requests build and test only (the
+# installers are then under the run's Artifacts). Also runs by hand from the Actions tab.
 name: Build installers
 
 on:
@@ -38,6 +39,16 @@ jobs:
           lua5.4 tests/reaper_mock.lua "$RUNNER_TEMP/bridge"
           build/max_upstream_tests --bridge-dir "$RUNNER_TEMP/bridge"
           (cd reaper && zip -r ../MAX-Tracker-Reaper-pack.zip MAXTracker ControlHub-snippets)
+      - name: Linux package
+        run: |
+          v=$(sed -nE 's/^project\(MaxTrackerVST VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          mkdir -p "pkg/MAX Tracker $v"
+          cp -R "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" "pkg/MAX Tracker $v/"
+          if [ -d build/MAXTracker_artefacts/Release/Standalone ]; then cp -R build/MAXTracker_artefacts/Release/Standalone/* "pkg/MAX Tracker $v/"; fi
+          printf '%s\n' "MAX Tracker $v for Linux" "" \
+            "VST3: copy 'MAX Tracker.vst3' into ~/.vst3 (or /usr/lib/vst3), then in Reaper: Options > Preferences > Plug-ins > VST > Re-scan." \
+            "Standalone: run 'MAX Tracker'." "Reaper / Control Hub scripts: MAX-Tracker-Reaper-pack.zip from the same release." > "pkg/MAX Tracker $v/INSTALL.txt"
+          tar -C pkg -czf "MAX-Tracker-$v-Linux.tar.gz" "MAX Tracker $v"
       - name: Plugin host test
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" build/max_host_check_artefacts/Release/max_host_check \
@@ -53,6 +64,10 @@ jobs:
         with:
           name: reaper-pack
           path: MAX-Tracker-Reaper-pack.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: MAX-Tracker-*-Linux.tar.gz
 
   macos:
     runs-on: macos-15
@@ -141,22 +156,39 @@ jobs:
           path: dist/*.exe
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # every push to main (and every v* tag) publishes the release v<version>; a later push with the same version
+    # replaces its files, so the release always has the newest build of that version
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else echo "tag=v$(sed -nE 's/^project\(MaxTrackerVST VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - run: ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.v.outputs.tag }}
+          name: MAX Tracker ${{ steps.v.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.dmg
             dist/*.exe
+            dist/*-Linux.tar.gz
             dist/MAX-Tracker-Reaper-pack.zip
           body: |
             **macOS 11+ (Intel and Apple Silicon):** download `MAX-Tracker-*-macOS.dmg`, open it, right-click **Install MAX Tracker.pkg** > Open.
             **Windows 10/11:** download `MAX-Tracker-*-Windows-Setup.exe` and run it.
+            **Linux:** download `MAX-Tracker-*-Linux.tar.gz`, unpack it, copy `MAX Tracker.vst3` into `~/.vst3`.
             Then in Reaper: Options > Preferences > Plug-ins > VST > Re-scan. See the README for the two ways to use it.
             **Reaper / Control Hub scripts:** `MAX-Tracker-Reaper-pack.zip`: drop the MAXTracker folder into Reaper's Scripts folder (see its INSTALL.txt).
