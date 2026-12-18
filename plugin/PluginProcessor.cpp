@@ -127,7 +127,13 @@ MaxTrackerProcessor::~MaxTrackerProcessor() {
 
 // ---- the bridge to Reaper scripts --------------------------------------------------------------------------------------
 juce::File MaxTrackerProcessor::bridgeFolder() {
+    // Mac: ~/Library/Application Support/MAX Tracker/Bridge, Windows: %APPDATA%/MAX Tracker/Bridge,
+    // Linux: ~/.config/MAX Tracker/Bridge (MAXTracker_lib.lua looks in the same places)
+#if JUCE_MAC
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("Application Support/MAX Tracker/Bridge");
+#else
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MAX Tracker").getChildFile("Bridge");
+#endif
 }
 
 juce::String MaxTrackerProcessor::bridgeId() const { return "MT-" + juce::String(bridgeParam_->get()).paddedLeft('0', 6); }

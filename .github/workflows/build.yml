@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxcursor-dev libxinerama-dev \
-            libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+            libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb lua5.4 zip
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -31,7 +31,13 @@ jobs:
       - name: Tracker core tests
         run: |
           build/max_tracker_tests tests/data/app_project.json
+          build/max_upstream_tests
           build/max_patch_stress
+      - name: Reaper pack (fake REAPER) + the plug-in's bridge reading what the scripts wrote
+        run: |
+          lua5.4 tests/reaper_mock.lua "$RUNNER_TEMP/bridge"
+          build/max_upstream_tests --bridge-dir "$RUNNER_TEMP/bridge"
+          (cd reaper && zip -r ../MAX-Tracker-Reaper-pack.zip MAXTracker ControlHub-snippets)
       - name: Plugin host test
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" build/max_host_check_artefacts/Release/max_host_check \
@@ -43,6 +49,10 @@ jobs:
           path: |
             build/MAXTracker_artefacts/Release/VST3
             editor.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reaper-pack
+          path: MAX-Tracker-Reaper-pack.zip
 
   macos:
     runs-on: macos-15
@@ -67,6 +77,7 @@ jobs:
       - name: Tests (Apple Silicon)
         run: |
           build/max_tracker_tests tests/data/app_project.json
+          build/max_upstream_tests
           build/max_patch_stress 3
           build/max_host_check_artefacts/Release/max_host_check "build/MAXTracker_artefacts/Release/VST3/MAX Tracker.vst3" tests/data/app_project.json
       - name: Tests (Intel, through Rosetta)
@@ -107,6 +118,9 @@ jobs:
           $t = Get-ChildItem build -Recurse -Filter max_tracker_tests.exe | Select-Object -First 1
           & $t.FullName tests\data\app_project.json
           if ($LASTEXITCODE -ne 0) { throw "tracker tests failed" }
+          $u = Get-ChildItem build -Recurse -Filter max_upstream_tests.exe | Select-Object -First 1
+          & $u.FullName
+          if ($LASTEXITCODE -ne 0) { throw "upstream tests failed" }
           $ps = Get-ChildItem build -Recurse -Filter max_patch_stress.exe | Select-Object -First 1
           & $ps.FullName 3
           if ($LASTEXITCODE -ne 0) { throw "patch stress failed" }
@@ -140,7 +154,9 @@ jobs:
           files: |
             dist/*.dmg
             dist/*.exe
+            dist/MAX-Tracker-Reaper-pack.zip
           body: |
             **macOS 11+ (Intel and Apple Silicon):** download `MAX-Tracker-*-macOS.dmg`, open it, right-click **Install MAX Tracker.pkg** > Open.
             **Windows 10/11:** download `MAX-Tracker-*-Windows-Setup.exe` and run it.
             Then in Reaper: Options > Preferences > Plug-ins > VST > Re-scan. See the README for the two ways to use it.
+            **Reaper / Control Hub scripts:** `MAX-Tracker-Reaper-pack.zip`: drop the MAXTracker folder into Reaper's Scripts folder (see its INSTALL.txt).

@@ -1,0 +1,14 @@
+{
+  "format": "maxtracker-layout", "version": 1,
+  "name": "6 tracks: 2 MAX drums + 4 external instruments",
+  "about": "Kick and snare from the MAX synths on their own outputs; bass, reese, pad and lead go out as MIDI to your plug-ins (ReaSynth stands in until you swap them).",
+  "layout": "multi", "steps": 16, "mode": "SYNTHS",
+  "tracks": [
+    { "name": "KICK", "audio": true },
+    { "name": "SNARE", "audio": true },
+    { "name": "BASS", "plugin": "ReaSynth" },
+    { "name": "REESE", "plugin": "ReaSynth" },
+    { "name": "PAD", "plugin": "ReaSynth" },
+    { "name": "LEAD", "plugin": "ReaSynth" }
+  ]
+}

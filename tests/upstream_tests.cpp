@@ -2,6 +2,9 @@
 // (the MIDI each parameter kind sends), the MIDI file export, and the bridge commands Reaper scripts send.
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -88,7 +91,53 @@ static bool readMidi(const std::vector<uint8_t>& f, int& ntracks, int& ppq, std:
     return p == f.size();
 }
 
-int main() {
+// --bridge-dir DIR: applies every *.cmd.json the Reaper scripts wrote there (tests/reaper_mock.lua) to a fresh
+// song and checks the plug-in accepts all of it
+static int checkBridgeDir(const std::string& dir) {
+    namespace fs = std::filesystem;
+    int files = 0;
+    for (const auto& f : fs::directory_iterator(dir)) {
+        const std::string name = f.path().filename().string();
+        if (name.size() < 9 || name.substr(name.size() - 9) != ".cmd.json") continue;
+        std::ifstream in(f.path());
+        std::stringstream ss;
+        ss << in.rdbuf();
+        const J cmd = J::parse(ss.str(), nullptr, false);
+        CHECK(!cmd.is_discarded());
+        if (cmd.is_discarded()) continue;
+        Song s = Song::blank(8, 16);
+        const auto r = applyBridgeCommand(s, cmd);
+        if (!r.ok) std::printf("FAIL %s: %s\n", name.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        // what the script linked arrives with the numbers it chose
+        for (const auto& c : cmd["commands"]) {
+            std::vector<J> tracks;
+            if (c["cmd"] == "track") tracks.push_back(c);
+            if (c["cmd"] == "tracks") for (const auto& t : c["tracks"]) tracks.push_back(t);
+            for (size_t i = 0; i < tracks.size(); ++i) {
+                const auto& t = tracks[i];
+                if (!t.contains("external") || !t["external"].contains("params")) continue;
+                const int ti = c["cmd"] == "track" ? t["track"].get<int>() - 1 : int(i);
+                const auto& ext = s.tracks[size_t(ti)].ext;
+                CHECK(ext.enabled && ext.params.size() == t["external"]["params"].size());
+                for (size_t k = 0; k < ext.params.size(); ++k) {
+                    CHECK(ext.params[k].number == t["external"]["params"][k]["number"].get<int>());
+                    CHECK(ext.params[k].fxParam == t["external"]["params"][k]["fxParam"].get<int>());
+                }
+                if (t.value("lanesForParams", false))
+                    CHECK(int(s.tracks[size_t(ti)].autoParams.size()) == std::min<int>(kAutoLanes, int(ext.params.size())));
+            }
+        }
+        std::printf("  %s: %s\n", name.c_str(), r.message.c_str());
+        ++files;
+    }
+    CHECK(files > 0);
+    std::printf("bridge files: %d, %d checks, %d failed\n", files, checks, failures);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--bridge-dir") return checkBridgeDir(argv[2]);
     // ---- the envelope ----
     {
         Envelope e;

@@ -403,7 +403,11 @@ int main(int argc, char** argv) {
             std::printf("bridge id: %s\n", id.toRawUTF8());
             CHECK(id.startsWith("MT-") && id.length() == 9, "bridge id text %s", id.toRawUTF8());
             CHECK(!idp->isAutomatable(), "BRIDGE ID is automatable");
+#if JUCE_MAC
+            const auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("Application Support/MAX Tracker/Bridge");
+#else
             const auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("MAX Tracker/Bridge");
+#endif
             dir.createDirectory();
             const auto cmd = dir.getChildFile(id + ".cmd.json");
             cmd.replaceWithText(R"({"seq":77,"commands":[{"cmd":"layout","layout":"multi","tracks":4,"mode":"MIDI OUT"},)"
