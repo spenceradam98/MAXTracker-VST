@@ -118,7 +118,8 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           $v = "$env:GITHUB_REF_NAME" -replace '^v',''
-          if ($v -notmatch '^\d') { $v = (Select-String -Path CMakeLists.txt -Pattern 'project\(MaxTrackerVST VERSION ([0-9.]+)').Matches[0].Groups[1].Value }
+          # a tag gives its version; a PR build's ref is "<n>/merge", so it (and a branch) uses the CMake version
+          if ($v -notmatch '^\d+(\.\d+)*$') { $v = (Select-String -Path CMakeLists.txt -Pattern 'project\(MaxTrackerVST VERSION ([0-9.]+)').Matches[0].Groups[1].Value }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" packaging\windows\installer.iss
           if ($LASTEXITCODE -ne 0) { throw "installer failed" }
       - uses: actions/upload-artifact@v4
