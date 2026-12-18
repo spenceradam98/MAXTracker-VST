@@ -72,7 +72,8 @@ public:
     explicit MidiDrag(MaxTrackerEditor& ed) : juce::TextButton("MIDI"), ed_(ed) {
         setTooltip("Drag this into Reaper's arrange view: the pattern on screen as a MIDI item (Shift+drag: the whole song), "
                    "every track on its own channel with its automation as CC. Click for more.");
-        setColour(juce::TextButton::buttonColourId, theme::accent.darker(0.6f));
+        setColour(juce::TextButton::buttonColourId, theme::onBg);
+        setColour(juce::TextButton::textColourOffId, theme::onText);
     }
     void mouseDrag(const juce::MouseEvent& e) override {
         if (dragging_ || e.getDistanceFromDragStart() < 6) return;
@@ -263,6 +264,7 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
     else setStatus("Keys: Z S X D C... and Q 2 W 3 E... play notes, 1 = OFF, [ ] octave, arrows / TAB move, SPACE plays. "
                    "In Reaper, tick \"Send all keyboard input to plug-in\" in the FX window's + menu.", true);
     sendLookAndFeelChange();  // the children were added after setLookAndFeel: give them the theme's text boxes too
+    panel_.restyle();
     startTimerHz(30);
     juce::MessageManager::callAsync([sp = juce::Component::SafePointer<PatternGrid>(&grid_)] { if (sp) sp->grabKeyboardFocus(); });
 }
@@ -292,6 +294,9 @@ void MaxTrackerEditor::setTheme(const juce::String& id, bool share) {
     };
     remap(*this);
     rec_.setColour(juce::TextButton::buttonOnColourId, theme::bad.darker(0.3f));
+    midiDrag_->setColour(juce::TextButton::buttonColourId, theme::onBg);
+    midiDrag_->setColour(juce::TextButton::textColourOffId, theme::onText);
+    autoBtn_.setColour(juce::TextButton::buttonOnColourId, theme::autoLane.darker(0.3f));
     status_.setFont(theme::ui(12.f));
     sendLookAndFeelChange();
     panel_.restyle();

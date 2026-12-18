@@ -418,7 +418,8 @@ void SoundPanel::refresh(bool force) {
     title_.setText("TRACK " + juce::String(track_ + 1).paddedLeft('0', 2), juce::dontSendNotification);
     title_.setColour(juce::Label::textColourId, theme::readable(juce::Colour(tr.colour), theme::panel));
     if (!name_.hasKeyboardFocus(true)) name_.setText(util::utf8(tr.name), false);
-    name_.applyColourToAllText(name_.findColour(juce::TextEditor::textColourId));  // the theme's text colour
+    name_.removeColour(juce::TextEditor::textColourId);  // follow the look's (theme's) text colour
+    name_.applyColourToAllText(name_.findColour(juce::TextEditor::textColourId), false);
     channel_.setSelectedId(tr.midiChannel, juce::dontSendNotification);
     if (!vol_.isMouseButtonDown()) { vol_.setValue(tr.volume, juce::dontSendNotification); vol_.updateText(); }
     if (!pan_.isMouseButtonDown()) { pan_.setValue(tr.pan, juce::dontSendNotification); pan_.updateText(); }
