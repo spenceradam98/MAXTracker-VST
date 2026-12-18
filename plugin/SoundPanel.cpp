@@ -390,6 +390,11 @@ void SoundPanel::editSound(const std::function<void(mt::Sound&)>& fn) {
     refresh(true);
 }
 
+void SoundPanel::restyle() {
+    shownKey_.clear();  // rebuild the parameter rows in the new theme's colours
+    refresh(true);
+}
+
 void SoundPanel::refresh(bool force) {
     const int ver = proc_.songVersion();
     if (!force && ver == version_) return;
@@ -411,8 +416,10 @@ void SoundPanel::refresh(bool force) {
     if (!ok) return;
     const juce::ScopedValueSetter<bool> u(updating_, true);
     title_.setText("TRACK " + juce::String(track_ + 1).paddedLeft('0', 2), juce::dontSendNotification);
-    title_.setColour(juce::Label::textColourId, juce::Colour(tr.colour));
+    title_.setColour(juce::Label::textColourId, theme::readable(juce::Colour(tr.colour), theme::panel));
     if (!name_.hasKeyboardFocus(true)) name_.setText(util::utf8(tr.name), false);
+    name_.removeColour(juce::TextEditor::textColourId);  // follow the look's (theme's) text colour
+    name_.applyColourToAllText(name_.findColour(juce::TextEditor::textColourId), false);
     channel_.setSelectedId(tr.midiChannel, juce::dontSendNotification);
     if (!vol_.isMouseButtonDown()) { vol_.setValue(tr.volume, juce::dontSendNotification); vol_.updateText(); }
     if (!pan_.isMouseButtonDown()) { pan_.setValue(tr.pan, juce::dontSendNotification); pan_.updateText(); }
@@ -473,6 +480,7 @@ void SoundPanel::rebuildParams() {
         shownKey_ = key;
         params_->setSize(juce::jmax(100, viewport_.getMaximumVisibleWidth()), 10);
         params_->build(spec, values);
+        params_->sendLookAndFeelChange();  // the new sliders' text boxes were made before they had the window's look
     } else if (spec) {
         params_->setValues(values);
     }

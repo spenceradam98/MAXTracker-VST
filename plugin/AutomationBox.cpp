@@ -642,7 +642,7 @@ void AutomationBox::paint(juce::Graphics& g) {
             for (int i = 0; i < int(env_.pts.size()); ++i) {
                 const auto& p = env_.pts[size_t(i)];
                 const auto r = juce::Rectangle<float>(5, 5).withCentre({stepToX(p.x), valToY(p.y)});
-                g.setColour(i == dragIdx_ ? juce::Colours::white : p.hold ? theme::warn : theme::autoLane.brighter(0.4f));
+                g.setColour(i == dragIdx_ ? theme::text : p.hold ? theme::warn : theme::autoLane.brighter(0.4f));
                 g.fillRect(r);
             }
     }

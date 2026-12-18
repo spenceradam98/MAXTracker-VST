@@ -220,7 +220,7 @@ void ExtPanel::rebuildRows() {
         r->value.onDragStart = [this, i, sl = &r->value] { proc_.touchAutoParam(track_, mt::extParamId(i), sl->getValue(), 0); };
         r->value.onDragEnd = [this, i, sl = &r->value] { proc_.touchAutoParam(track_, mt::extParamId(i), sl->getValue(), 2); };
         r->lane.setColour(juce::TextButton::buttonOnColourId, theme::autoLane);
-        r->lane.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        r->lane.setColour(juce::TextButton::textColourOnId, theme::autoLane.contrasting(1.f));
         r->lane.setTooltip("Add an automation lane for this parameter (pattern lane, curve, and a Reaper parameter); click again to remove it");
         r->lane.onClick = [this, i] { later(this, [this, i] { laneButton(i); }); };
         r->del.setTooltip("Remove this parameter");

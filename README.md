@@ -125,6 +125,13 @@ cell explains it, and the status bar describes it when the cursor lands on it. R
 command from the list. Commands the plugin plays: **PR, SD, RT, GL, FL** (filter cutoff) and **RS** (resonance);
 the app's others are dimmed and kept for the web app.
 
+## Themes
+The **THEME** button (bottom right) has the same 103 themes as the MAX Tracker app, MaxSample, the MAX Engines plugins
+and the Control Hub / Sample Browser ReaPacks, one submenu per page: MAX Tracker 1-2, Tracker Mini 1-3,
+MaxSample + VSTs, Control Hub 1-4. The default is the plugin's own dark look (MaxSample + VSTs > MAX Tracker VST Dark).
+The choice is shared: pick a theme here or in any MAX Engines plugin and every open MAX window on the computer switches
+to it. The lane colours stay the app's, darkened where a light theme needs it. See [`themes/`](themes/README.md).
+
 ## Opening MAX Tracker projects
 **OPEN** reads a project saved by the MAX Tracker web app (File > Save, `.json`, samples embedded); **SAVE** writes the
 same format back, so it opens in the app. The song is also saved inside your Reaper project automatically.

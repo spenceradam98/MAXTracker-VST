@@ -72,7 +72,8 @@ public:
     explicit MidiDrag(MaxTrackerEditor& ed) : juce::TextButton("MIDI"), ed_(ed) {
         setTooltip("Drag this into Reaper's arrange view: the pattern on screen as a MIDI item (Shift+drag: the whole song), "
                    "every track on its own channel with its automation as CC. Click for more.");
-        setColour(juce::TextButton::buttonColourId, theme::accent.darker(0.6f));
+        setColour(juce::TextButton::buttonColourId, theme::onBg);
+        setColour(juce::TextButton::textColourOffId, theme::onText);
     }
     void mouseDrag(const juce::MouseEvent& e) override {
         if (dragging_ || e.getDistanceFromDragStart() < 6) return;
@@ -106,6 +107,8 @@ private:
 
 // ---- the window ------------------------------------------------------------------------------------------------------
 MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEditor(&p), proc_(p), grid_(p), panel_(p), autoBox_(p) {
+    // the theme shared by every MAX app and plugin on this computer (themes/MaxThemeJuce.h)
+    themeStamp_ = maxthemes::sharedThemeStamp();
     setLookAndFeel(&lnf_);
     order_ = std::make_unique<OrderStrip>(p);
     midiDrag_ = std::make_unique<MidiDrag>(*this);
@@ -224,6 +227,11 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
     order_->onShow = [this](int pattern) { grid_.showPattern(pattern); };
     addAndMakeVisible(*order_);
 
+    themeBtn_.setTooltip("Theme: the same 103 themes as MAX Tracker, MaxSample, the MAX plugins and the Control Hub ReaPacks. "
+                         "Shared: every MAX window on this computer follows it.");
+    themeBtn_.onClick = [this] { showThemeMenu(); };
+    addAndMakeVisible(themeBtn_);
+
     status_.setFont(theme::ui(12.f));
     status_.setColour(juce::Label::textColourId, theme::dim);
     addAndMakeVisible(status_);
@@ -255,6 +263,8 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
     if (proc_.lastStateError.isNotEmpty()) setStatus(proc_.lastStateError, true);
     else setStatus("Keys: Z S X D C... and Q 2 W 3 E... play notes, 1 = OFF, [ ] octave, arrows / TAB move, SPACE plays. "
                    "In Reaper, tick \"Send all keyboard input to plug-in\" in the FX window's + menu.", true);
+    sendLookAndFeelChange();  // the children were added after setLookAndFeel: give them the theme's text boxes too
+    panel_.restyle();
     startTimerHz(30);
     juce::MessageManager::callAsync([sp = juce::Component::SafePointer<PatternGrid>(&grid_)] { if (sp) sp->grabKeyboardFocus(); });
 }
@@ -262,6 +272,43 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
 MaxTrackerEditor::~MaxTrackerEditor() {
     stopTimer();
     setLookAndFeel(nullptr);
+}
+
+void MaxTrackerEditor::setTheme(const juce::String& id, bool share) {
+    if (share) {
+        maxthemes::setSharedThemeId(id);
+        themeStamp_ = maxthemes::sharedThemeStamp();
+    }
+    const juce::Colour was[] = {theme::accent, theme::dim, theme::text, theme::good, theme::bad, theme::warn};
+    theme::apply(id);
+    lnf_.refresh();
+    const juce::Colour now[] = {theme::accent, theme::dim, theme::text, theme::good, theme::bad, theme::warn};
+    // labels were given palette colours when they were made: move each one to the new palette
+    std::function<void(juce::Component&)> remap = [&](juce::Component& c) {
+        if (auto* l = dynamic_cast<juce::Label*>(&c)) {
+            const auto col = l->findColour(juce::Label::textColourId);
+            for (size_t i = 0; i < std::size(was); ++i)
+                if (col == was[i]) { l->setColour(juce::Label::textColourId, now[i]); break; }
+        }
+        for (auto* ch : c.getChildren()) remap(*ch);
+    };
+    remap(*this);
+    rec_.setColour(juce::TextButton::buttonOnColourId, theme::bad.darker(0.3f));
+    midiDrag_->setColour(juce::TextButton::buttonColourId, theme::onBg);
+    midiDrag_->setColour(juce::TextButton::textColourOffId, theme::onText);
+    autoBtn_.setColour(juce::TextButton::buttonOnColourId, theme::autoLane.darker(0.3f));
+    status_.setFont(theme::ui(12.f));
+    sendLookAndFeelChange();
+    panel_.restyle();
+    repaint();
+}
+
+void MaxTrackerEditor::showThemeMenu() {
+    maxthemes::themeMenu(theme::currentId(), 1).showMenuAsync(
+        juce::PopupMenu::Options().withTargetComponent(&themeBtn_),
+        [safe = juce::Component::SafePointer<MaxTrackerEditor>(this)](int r) {
+            if (safe != nullptr && r > 0 && r <= maxthemes::kNumThemes) safe->setTheme(maxthemes::kThemes[r - 1].id, true);
+        });
 }
 
 void MaxTrackerEditor::setStatus(const juce::String& s, bool sticky) {
@@ -319,6 +366,15 @@ void MaxTrackerEditor::timerCallback() {
     songMode_.setToggleState(proc_.songModeParam()->get(), juce::dontSendNotification);
     rec_.setToggleState(proc_.recordArmed.load(), juce::dontSendNotification);
     updateBar();
+    if (++themeTicks_ >= 30) {  // once a second: follow a theme picked in another MAX window
+        themeTicks_ = 0;
+        const auto stamp = maxthemes::sharedThemeStamp();
+        if (stamp != themeStamp_) {
+            themeStamp_ = stamp;
+            const auto id = maxthemes::sharedThemeId(theme::kDefaultTheme);
+            if (id != theme::currentId()) setTheme(id, false);
+        }
+    }
     if (autoShown_) {
         const int lane = grid_.cursorLane();
         if (grid_.cursorTrack() != autoTrack_ || grid_.shownPattern() != autoPattern_ || (lane >= 0 && lane != autoLane_)) {
@@ -513,7 +569,9 @@ void MaxTrackerEditor::resized() {
     bar.removeFromLeft(6);
     order_->setBounds(bar);
 
-    status_.setBounds(r.removeFromBottom(22).reduced(8, 0));
+    auto foot = r.removeFromBottom(22).reduced(8, 0);
+    themeBtn_.setBounds(foot.removeFromRight(64).reduced(0, 2));
+    status_.setBounds(foot);
     panel_.setBounds(r.removeFromRight(320));
     if (autoShown_) autoBox_.setBounds(r.removeFromBottom(juce::jlimit(150, 280, r.getHeight() * 2 / 5)));
     grid_.setBounds(r);

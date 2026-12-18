@@ -12,6 +12,8 @@ public:
     explicit SoundPanel(MaxTrackerProcessor& p);
     ~SoundPanel() override;
     void setTrack(int t);
+    /// After a theme change: rebuilds the rows that were coloured when they were made.
+    void restyle();
     /// Re-reads the song when it changed (editor timer).
     void refresh(bool force = false);
     void paint(juce::Graphics&) override;
