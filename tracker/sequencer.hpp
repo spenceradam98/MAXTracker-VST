@@ -8,6 +8,7 @@
 //   * OFF ends the track's notes.
 // No allocation on the audio thread once reserve() has run.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <random>
@@ -27,6 +28,8 @@ struct SeqEvent {
     int velocity = 100;   // MIDI velocity 1..127, or the CC value
     float level = 0.25f;  // the level the app gives its engines (VOL / 255)
     int offset = 0;       // sample offset inside the block
+    float norm = -1.f;    // Param from a curve: the value at full resolution 0..1 (-1 = velocity / 127)
+    bool curve = false;   // Param from an automation curve (sent only when it changes)
 };
 
 class Sequencer {
@@ -59,6 +62,7 @@ private:
     struct Active { int track, slot, note; double offAt; bool hold; };
 
     void fireStep(const Song& s, long long abs);
+    void curves(const Song& s, double pos, double end);
     void queue(double at, const SeqEvent& e) { pending_.push_back({at, e, queued_++}); }
     void noteOn(int track, int slot, int note, int vel, float level, double at, double len, bool hold);
     void releaseTrack(int track, double at);
@@ -71,6 +75,9 @@ private:
     bool wasPlaying_ = false;
     uint32_t queued_ = 0;
     std::mt19937 rng_;
+    std::array<std::array<float, kAutoLanes>, kMaxTracks> curveLast_{};
+public:
+    static constexpr int kCurveRes = 32;  // curve points per step (a 128th-note triplet... finer than any CC needs)
 };
 
 }  // namespace mt

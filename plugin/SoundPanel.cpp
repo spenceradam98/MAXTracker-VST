@@ -224,6 +224,22 @@ SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
     ownOut_.onClick = [this] { const bool on = ownOut_.getToggleState(); editTrack([&](mt::Track& t) { t.ownOutput = on; }); };
     addAndMakeVisible(ownOut_);
 
+    external_.setTooltip("On: this track plays an external instrument: the plug-in after MAX Tracker in the FX chain (or any MIDI "
+                         "instrument on the track's channel). Its notes and automation leave as MIDI in every MODE, and its MAX sound is silent.");
+    external_.onClick = [this] {
+        const bool on = external_.getToggleState();
+        editTrack([&](mt::Track& t) { t.ext.enabled = on; }, true);
+        proc_.panic();
+        refresh(true);
+    };
+    addAndMakeVisible(external_);
+    ext_ = std::make_unique<ExtPanel>(p);
+    ext_->onStatus = [this](const juce::String& m) { if (onStatus) onStatus(m); };
+    ext_->onLanesChanged = [this] { proc_.edit([](mt::Song&) {}); };
+    extView_.setViewedComponent(ext_.get(), false);
+    extView_.setScrollBarsShown(true, false);
+    addChildComponent(extView_);
+
     defaultInst_.setTooltip("What a note with no INS plays: the track's own sound, or a bank slot");
     defaultInst_.onChange = [this] {
         if (updating_) return;
@@ -300,7 +316,10 @@ SoundPanel::SoundPanel(MaxTrackerProcessor& p) : proc_(p) {
     refresh(true);
 }
 
-SoundPanel::~SoundPanel() { viewport_.setViewedComponent(nullptr, false); }
+SoundPanel::~SoundPanel() {
+    viewport_.setViewedComponent(nullptr, false);
+    extView_.setViewedComponent(nullptr, false);
+}
 
 bool SoundPanel::editingTrackSound() const {
     return sound_.isSynthEngine() && (trackDefault_ >= 1 ? target_ == trackDefault_ - 1 : target_ == -1);
@@ -405,6 +424,15 @@ void SoundPanel::refresh(bool force) {
     if (!pan_.isMouseButtonDown()) { pan_.setValue(tr.pan, juce::dontSendNotification); pan_.updateText(); }
     hold_.setToggleState(tr.hold, juce::dontSendNotification);
     ownOut_.setToggleState(tr.ownOutput, juce::dontSendNotification);
+    external_.setToggleState(tr.ext.enabled, juce::dontSendNotification);
+    extOn_ = tr.ext.enabled;
+    channel_.setTooltip(extOn_ ? "The MIDI channel this track's notes and automation go out on, to its instrument"
+                               : "The MIDI channel this track's notes go out on (MIDI OUT mode)");
+    for (juce::Component* c : std::initializer_list<juce::Component*>{&defLabel_, &defaultInst_, &soundLabel_, &target_box_, &engineLabel_, &engine_,
+                                                                     &viewport_, &vol_, &pan_, &volLabel_, &panLabel_, &ownOut_})
+        c->setVisible(!extOn_);
+    extView_.setVisible(extOn_);
+    if (extOn_) ext_->show(track_, force);
 
     defaultInst_.clear(juce::dontSendNotification);
     target_box_.clear(juce::dontSendNotification);
@@ -423,12 +451,12 @@ void SoundPanel::refresh(bool force) {
         if (sound_.valid() && util::engineChoices()[i].kind == (sound_.isSample() ? std::string("sample") : sound_.engine)) eid = int(i) + 1;
     engine_.setSelectedId(eid, juce::dontSendNotification);
 
-    const auto* bank = mt::presetBank(sound_.engine);
+    const auto* bank = extOn_ ? nullptr : mt::presetBank(sound_.engine);
     preset_.setVisible(bank != nullptr);
     savePatch_.setVisible(bank != nullptr);
     prev_.setVisible(bank != nullptr);
     next_.setVisible(bank != nullptr);
-    loadSample_.setVisible(sound_.isSample());
+    loadSample_.setVisible(!extOn_ && sound_.isSample());
     if (bank)
         preset_.setButtonText(sound_.preset >= 0 && sound_.preset < bank->count
                                   ? juce::String(sound_.preset + 1).paddedLeft('0', 3) + " " + util::utf8(bank->names[sound_.preset])
@@ -598,7 +626,7 @@ void SoundPanel::paint(juce::Graphics& g) {
     g.fillAll(theme::panel);
     g.setColour(theme::line);
     g.fillRect(0, 0, 1, getHeight());
-    g.fillRect(8, soundLabel_.getY() - 6, getWidth() - 16, 1);
+    if (!extOn_) g.fillRect(8, soundLabel_.getY() - 6, getWidth() - 16, 1);
 }
 
 void SoundPanel::resized() {
@@ -615,12 +643,22 @@ void SoundPanel::resized() {
         c.setBounds(a);
     };
     labelled(chLabel_, channel_);
-    labelled(volLabel_, vol_);
-    labelled(panLabel_, pan_);
+    if (!extOn_) {
+        labelled(volLabel_, vol_);
+        labelled(panLabel_, pan_);
+    }
     {
         auto a = row(22);
         hold_.setBounds(a.removeFromLeft(a.getWidth() / 2));
         ownOut_.setBounds(a);
+    }
+    external_.setBounds(row(22));
+    if (extOn_) {
+        r.removeFromTop(6);
+        extView_.setBounds(r);
+        ext_->setSize(juce::jmax(100, extView_.getMaximumVisibleWidth()), juce::jmax(10, ext_->getHeight()));
+        ext_->resized();
+        return;
     }
     labelled(defLabel_, defaultInst_);
     r.removeFromTop(10);

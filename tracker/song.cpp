@@ -247,6 +247,72 @@ void Pattern::resize(int trackCount, int len) {
     length = len;
     tracks.resize(size_t(std::max(0, trackCount)));
     for (auto& t : tracks) t.resize(size_t(len));
+    curves.resize(size_t(std::max(0, trackCount)));
+}
+
+// ---- external instruments ------------------------------------------------------------------------------------------
+const char* extKindName(ExtParam::Kind k) {
+    switch (k) {
+        case ExtParam::CC: return "CC";
+        case ExtParam::CC14: return "CC14";
+        case ExtParam::PitchBend: return "PB";
+        case ExtParam::Aftertouch: return "AT";
+        case ExtParam::Program: return "PC";
+        case ExtParam::NRPN: return "NRPN";
+        default: return "CC";
+    }
+}
+ExtParam::Kind extKindFromName(const std::string& s) {
+    for (int k = 0; k < ExtParam::KindCount; ++k)
+        if (s == extKindName(ExtParam::Kind(k))) return ExtParam::Kind(k);
+    return ExtParam::CC;
+}
+const std::vector<int>& extFreeCcs() {
+    static const std::vector<int> v = [] {
+        std::vector<int> o;
+        auto skip = [](int c) {
+            return c == 0 || c == 1 || c == 2 || c == 4 || c == 6 || c == 7 || c == 8 || c == 10 || c == 11 || (c >= 32 && c <= 63) ||
+                   (c >= 64 && c <= 69) || (c >= 96 && c <= 101) || c >= 120;
+        };
+        for (int c = 3; c < 120; ++c)
+            if (!skip(c)) o.push_back(c);
+        return o;
+    }();
+    return v;
+}
+std::string extParamId(int i) { return "ext:" + std::to_string(i); }
+int extParamIndex(const std::string& id) {
+    if (id.size() < 5 || id.compare(0, 4, "ext:") != 0) return -1;
+    try {
+        const int i = std::stoi(id.substr(4));
+        return i >= 0 && i < kMaxExtParams ? i : -1;
+    } catch (...) { return -1; }
+}
+
+Song Song::externalLayout(int n, int steps) {
+    Song s = blank(std::max(1, std::min(kMaxTracks, n)), steps);
+    for (int i = 0; i < s.trackCount(); ++i) {
+        auto& t = s.tracks[size_t(i)];
+        t.ext.enabled = true;
+        t.midiChannel = i + 1;
+        if (n == 1) t.name = "MIDI";
+    }
+    return s;
+}
+
+std::string Song::laneLabel(int t, int k) const {
+    if (t < 0 || t >= trackCount()) return {};
+    const auto& tr = tracks[size_t(t)];
+    if (k < 0 || k >= int(tr.autoParams.size())) return {};
+    const auto& id = tr.autoParams[size_t(k)];
+    if (id.empty()) return {};
+    if (const int ei = extParamIndex(id); ei >= 0)
+        return ei < int(tr.ext.params.size()) && !tr.ext.params[size_t(ei)].name.empty() ? tr.ext.params[size_t(ei)].name
+                                                                                         : "EXT " + std::to_string(ei + 1);
+    const auto& snd = trackSound(t);
+    if (const auto* spec = maxdesk::synth::engine(snd.engine))
+        if (const int pi = spec->index(id); pi >= 0 && !spec->params[size_t(pi)].label.empty()) return spec->params[size_t(pi)].label;
+    return id;
 }
 
 // ---- Sound ---------------------------------------------------------------------------------------------------------
@@ -285,8 +351,10 @@ void Song::addTrack() {
 void Song::removeTrack(int t) {
     if (t < 0 || t >= int(tracks.size()) || tracks.size() <= 1) return;
     tracks.erase(tracks.begin() + t);
-    for (auto& p : patterns)
+    for (auto& p : patterns) {
         if (t < int(p.tracks.size())) p.tracks.erase(p.tracks.begin() + t);
+        if (t < int(p.curves.size())) p.curves.erase(p.curves.begin() + t);
+    }
 }
 
 int Song::addPattern(int len, int afterIndex) {
@@ -363,6 +431,11 @@ void Song::removeAutoLane(int t, int k) {
         for (auto& st : p.tracks[size_t(t)]) {
             for (int i = k; i + 1 < kAutoLanes; ++i) st.au[size_t(i)] = st.au[size_t(i + 1)];
             st.au[size_t(kAutoLanes - 1)] = -1;
+        }
+        if (t < int(p.curves.size())) {
+            auto& c = p.curves[size_t(t)];
+            for (int i = k; i + 1 < kAutoLanes; ++i) c[size_t(i)] = std::move(c[size_t(i + 1)]);
+            c[size_t(kAutoLanes - 1)] = Envelope{};
         }
     }
 }
@@ -443,6 +516,69 @@ int parseNote(const std::string& s) {
     } catch (...) { return kNoteEmpty; }
 }
 
+// ---- curves and external targets in JSON -----------------------------------------------------------------------------
+J envelopeToJson(const Envelope& e) {
+    J a = J::array();
+    for (const auto& p : e.pts) {
+        J q = J::array({std::round(p.x * 10000.0) / 10000.0, std::round(p.y * 10000.0) / 10000.0});
+        if (p.tension != 0 || p.hold) q.push_back(std::round(p.tension * 1000.0) / 1000.0);
+        if (p.hold) q.push_back(1);
+        a.push_back(q);
+    }
+    return a;
+}
+
+Envelope envelopeFromJson(const J& a, float length) {
+    Envelope e;
+    if (!a.is_array()) return e;
+    for (const auto& q : a) {
+        if (!q.is_array() || q.size() < 2 || !q[0].is_number() || !q[1].is_number()) continue;
+        CurvePoint p;
+        p.x = q[0].get<float>();
+        p.y = q[1].get<float>();
+        if (q.size() > 2 && q[2].is_number()) p.tension = q[2].get<float>();
+        if (q.size() > 3 && q[3].is_number()) p.hold = q[3].get<double>() != 0;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.tension)) continue;
+        e.pts.push_back(p);
+        if (e.pts.size() >= 8192) break;
+    }
+    e.clamp(std::max(1.f, length));
+    return e;
+}
+
+J extToJson(const ExtTarget& x) {
+    J ps = J::array();
+    for (const auto& p : x.params) {
+        J pj{{"name", p.name}, {"kind", extKindName(p.kind)}, {"number", p.number}};
+        if (p.fxParam >= 0) pj["fxParam"] = p.fxParam;
+        ps.push_back(pj);
+    }
+    return {{"enabled", x.enabled}, {"fxName", x.fxName}, {"preset", x.preset}, {"program", x.program}, {"bankMsb", x.bankMsb},
+            {"params", ps}};
+}
+
+ExtTarget extFromJson(const J& j) {
+    ExtTarget x;
+    if (!j.is_object()) return x;
+    x.enabled = flag(j, "enabled");
+    x.fxName = str(j, "fxName");
+    x.preset = str(j, "preset");
+    x.program = clampi(num(j, "program", -1), -1, 127);
+    x.bankMsb = clampi(num(j, "bankMsb", -1), -1, 127);
+    if (auto ps = j.find("params"); ps != j.end() && ps->is_array())
+        for (const auto& pj : *ps) {
+            if (!pj.is_object() || int(x.params.size()) >= kMaxExtParams) continue;
+            ExtParam p;
+            p.name = str(pj, "name");
+            p.kind = extKindFromName(str(pj, "kind", "CC"));
+            const int maxNum = p.kind == ExtParam::NRPN ? 16383 : p.kind == ExtParam::CC14 ? 31 : 127;
+            p.number = clampi(num(pj, "number", 0), 0, maxNum);
+            p.fxParam = num(pj, "fxParam", -1);
+            x.params.push_back(p);
+        }
+    return x;
+}
+
 // ---- project files -------------------------------------------------------------------------------------------------
 Song songFromJson(const J& j, std::vector<std::string>* warn) {
     if (!j.is_object()) throw std::runtime_error("That file is not a MAX Tracker project");
@@ -487,6 +623,7 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
             tr.ownOutput = flag(*pl, "ownOutput");
             const int pc = num(*pl, "midiChannel", 0);
             if (pc >= 1 && pc <= 16) tr.midiChannel = pc;
+            if (auto ex = pl->find("external"); ex != pl->end() && ex->is_object()) tr.ext = extFromJson(*ex);
             if (auto al = pl->find("autoLanes"); al != pl->end() && al->is_array()) {
                 pluginLanes[size_t(i)] = true;
                 for (const auto& a : *al)
@@ -539,6 +676,14 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
             const auto& steps = tl[size_t(t)];
             for (int k = 0; k < p.length && k < int(steps.size()); ++k) p.at(t, k) = stepFromJson(steps[size_t(k)]);
         }
+        if (pj.is_object())
+            if (auto pl = pj.find("plugin"); pl != pj.end() && pl->is_object())
+                if (auto cj = pl->find("curves"); cj != pl->end() && cj->is_array())
+                    for (const auto& c : *cj) {
+                        const int t = num(c, "track", -1), k = num(c, "lane", -1);
+                        if (t < 0 || t >= trackCount || k < 0 || k >= kAutoLanes) continue;
+                        p.curves[size_t(t)][size_t(k)] = envelopeFromJson(c.value("points", J::array()), float(p.length));
+                    }
         s.patterns.push_back(std::move(p));
     }
 
@@ -624,6 +769,12 @@ J songToJson(const Song& s) {
             tl.push_back(steps);
         }
         pj["tracks"] = tl;
+        J curves = J::array();
+        for (size_t ti = 0; ti < p.curves.size(); ++ti)
+            for (int k = 0; k < kAutoLanes; ++k)
+                if (!p.curves[ti][size_t(k)].empty())
+                    curves.push_back({{"track", int(ti)}, {"lane", k}, {"points", envelopeToJson(p.curves[ti][size_t(k)])}});
+        if (!curves.empty()) pj["plugin"] = {{"curves", curves}};
         pats.push_back(pj);
     }
     j["patterns"] = pats;
@@ -661,6 +812,7 @@ J songToJson(const Song& s) {
         if (!tj.contains("midiChannel")) tj["midiChannel"] = 0;
         tj["plugin"] = {{"midiChannel", t.midiChannel}, {"hold", t.hold}, {"ownOutput", t.ownOutput}, {"preset", t.own.preset},
                         {"autoLanes", t.autoParams}};
+        if (t.ext.enabled || !t.ext.params.empty() || !t.ext.fxName.empty()) tj["plugin"]["external"] = extToJson(t.ext);
         tracks.push_back(tj);
     }
     j["tracks"] = tracks;

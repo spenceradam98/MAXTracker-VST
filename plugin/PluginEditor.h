@@ -2,6 +2,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "AutomationBox.h"
 #include "PatternGrid.h"
 #include "PluginProcessor.h"
 #include "SoundPanel.h"
@@ -13,9 +14,15 @@ public:
     ~MaxTrackerEditor() override;
     void paint(juce::Graphics&) override;
     void resized() override;
+    /// Shows / hides the AUTOMATION box (the AUTOMATION button).
+    void showAutomation(bool on);
 
 private:
     class OrderStrip;
+    class MidiDrag;
+    void showNewMenu();
+    void saveMidi(bool song);
+    juce::File writeMidiTemp(bool song);
     void timerCallback() override;
     void setStatus(const juce::String& s, bool sticky = false);
     void openProject();
@@ -33,6 +40,11 @@ private:
     PatternGrid grid_;
     SoundPanel panel_;
     std::unique_ptr<OrderStrip> order_;
+    AutomationBox autoBox_;
+    std::unique_ptr<MidiDrag> midiDrag_;
+    juce::TextButton autoBtn_{"AUTOMATION"};
+    bool autoShown_ = false;
+    int autoTrack_ = -1, autoPattern_ = -1, autoLane_ = -2;
     juce::TooltipWindow tooltips_{this, 600};
 
     juce::Label logo_, bpm_, patLabel_, lenLabel_, octLabel_, stepLabel_, status_;

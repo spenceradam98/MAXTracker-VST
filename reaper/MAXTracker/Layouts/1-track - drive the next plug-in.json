@@ -1,0 +1,7 @@
+{
+  "format": "maxtracker-layout", "version": 1,
+  "name": "1-track: drive the plug-in after the tracker",
+  "about": "MAX Tracker first on the selected track; the plug-in after it gets notes, programs and its first 16 parameters linked to tracker lanes.",
+  "layout": "single", "steps": 16, "mode": "MIDI OUT",
+  "tracks": [ { "link": true } ]
+}

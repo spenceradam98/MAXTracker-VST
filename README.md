@@ -40,6 +40,56 @@ the side panel: one of the 36 MAX engines with all its presets (the Tracker Mini
 a basic voice, or a sample (LOAD SAMPLE). A track can also play the 48-slot **Instrument Bank** through the INS lane,
 like the app. **OWN OUTPUT** sends a track to its own output pair (Track 1-16) for separate Reaper mixer channels.
 
+## Programming another plug-in (external instruments)
+Turn on **EXTERNAL INSTRUMENT** in a track's side panel and that track stops playing a MAX sound: its notes, its
+automation lanes and its curves leave as MIDI on the track's MIDI channel, in every MODE, to whatever plug-in comes
+after MAX Tracker on the Reaper track (or on the track its MIDI is routed to). In the panel:
+- **TARGET**: the plug-in's name (shown in the pattern as `EXT > SERUM (CH 2)`), **PRESET** (a note for you and the
+  Control Hub), **PROGRAM** and **BANK** (sent when the song starts).
+- **PARAMETERS**: the knobs you want to program. Each one is a CC, 14-bit CC, pitch bend, aftertouch, program change
+  or NRPN, with a slider to try it live. **+A** gives it an automation lane; **+ 8 CCs** adds the usual synth set
+  (cutoff 74, resonance 71, attack, release, decay, vibrato, expression).
+- In Reaper, link the plug-in's knob to that CC (the knob's **Param > Parameter modulation/MIDI link**), or let the
+  Control Hub scripts do it for every parameter at once (below).
+
+**NEW** builds the usual setups: 8 MAX synth tracks, a **1-track tracker** that drives the next plug-in, or 2 to 16
+external tracks for multi-track routing (MODE set to MIDI OUT).
+
+## Drawing automation: the AUTOMATION box
+**AUTOMATION** (top bar) opens a curve editor under the pattern for the lane under the cursor (pick another in its
+lane menu, or **+ LANE** for any knob or external parameter). A drawn curve replaces that lane's step values and plays
+smoothly (32 points per step).
+- Tools: **DRAW** (freehand), **LINE** (click-drag straight segments), **EDIT** (drag points, double-click to add,
+  right-click a point to delete it or make it hold, Alt-drag bends a segment), **ERASE**. Snap: off, 1/4 step, 1/2, step,
+  2 steps, beat. Shift-drag selects a range. **UNDO** (Cmd/Ctrl+Z, 64 levels).
+- **SHAPE**: 28 generators (sine, triangle, saws, square, pulse, ramps, exponential and log rises and falls, S-curve,
+  swell, ADSR, sidechain pump, bounce, stairs, sample-and-hold, smooth random, drunk walk, chaos, euclidean gates,
+  accelerate / decelerate, arch, flat) with CYCLES, AMOUNT, PHASE and RANGE, applied to the selection or the pattern.
+- **TOOLS**: invert, reverse, smooth, quantize, randomize, simplify, squash into a range, raise / lower, shift by a
+  step, double / half speed, repeat the selection, copy / paste, bake into the lane's steps, and a curve from the steps.
+- A `~` in the lane header marks lanes with a curve. Curves are saved in the project and in Reaper's project state.
+
+## Printing MIDI by drag and drop
+The **MIDI** button in the top bar is a drag handle: drag it into Reaper's arrange view and the pattern on screen drops
+in as a `.mid` file (Shift-drag: the whole song), one MIDI track per tracker track, external tracks named after their
+target, curves as dense CC. Click it to save the pattern or song as a `.mid` file instead.
+
+## Reaper and the Control Hub
+`reaper/MAXTracker` is a script pack in the Control Hub's format (install: drop it into Reaper's Scripts folder, see
+its `INSTALL.txt`; the release also has it as `MAX-Tracker-Reaper-pack.zip`):
+- **Set up 1-track tracker**: MAX Tracker goes first on the selected track, and the first 16 parameters of the plug-in
+  after it are linked to tracker CCs, each with an automation lane.
+- **Route to new tracks / Route to selected tracks**: the tracker on its own track sends each of its tracks to its own
+  Reaper track (MIDI channel N arrives as channel 1), loads a plug-in or a Control Hub patch there and links it.
+  MAX synth tracks can come out of the tracker's own outputs onto their own mixer tracks instead.
+- **Apply layout / Save routing as layout**: layouts are small JSON files (4 factory ones) that build all of that in
+  one go; the Control Hub lists them on the MAX Tracker page.
+- **Print MIDI**: arms the tracker's track (or one PRINT track per tracker track) to record MIDI output.
+- **Send Automation Lab preset to a lane**: renders an Automation Lab preset as a tracker curve.
+
+The scripts talk to the plug-in through its **BRIDGE ID** parameter (`MT-123456`) and two small files; Reaper's audio
+must be running. `docs/CONTROL_HUB_INTEGRATION.md` is the full spec for the Control Hub side.
+
 ## User patches
 **SAVE** (next to the preset arrows) stores the sound you're editing as a user patch for that synth. Open the preset
 menu: your user patches come first, then the factory presets, which are built into the plugin and never change.
@@ -117,10 +167,13 @@ In Reaper, tick **Send all keyboard input to plug-in** in the FX window's **+** 
 
 ## Install
 - **macOS 11 Big Sur or newer, Intel or Apple Silicon** (a 2014 MacBook Pro is fine): `MAX-Tracker-<version>-macOS.dmg`
-  from the [Releases](../../releases) page. Open it, right-click **Install MAX Tracker.pkg** > **Open** (it isn't notarised
+  from the [latest release](../../releases/latest) (every merge to main updates the release for its version). Open it, right-click **Install MAX Tracker.pkg** > **Open** (it isn't notarised
   by Apple). Installs the VST3 and AU into `/Library/Audio/Plug-Ins` and the app into Applications.
 - **Windows 10/11 64-bit**: `MAX-Tracker-<version>-Windows-Setup.exe`. Installs the VST3 into
   `C:\Program Files\Common Files\VST3` and the app in the Start menu.
+- **Linux x86-64**: `MAX-Tracker-<version>-Linux.tar.gz`: copy `MAX Tracker.vst3` into `~/.vst3`; the standalone app
+  is next to it.
+- **Reaper / Control Hub scripts**: `MAX-Tracker-Reaper-pack.zip` (see "Reaper and the Control Hub" above).
 - Then in Reaper: **Options > Preferences > Plug-ins > VST > Re-scan**. It is listed as *VST3i: MAX Tracker (MAX Audio)*.
 
 ## Build it yourself
@@ -141,7 +194,9 @@ JUCE 8.0.4 is fetched on the first configure (or pass `-DJUCE_DIR=`).
 - `core/`: the 36 synth engines (MaxSample 0.8.1's C++ port of the tracker's engines, as in MAX Engines).
 - `presets/`: every engine's preset bank (firmware v10).
 - `plugin/`: the JUCE plugin: processor (modes, transport, MIDI, mixing, state) and the editor.
-- `tests/`: `tracker_tests` (timing, step semantics, project files, every engine), `host_check` (loads the VST3 like a
+- `reaper/`: the Reaper / Control Hub script pack (`MAXTracker`) and the snippets the Control Hub adds.
+- `tests/`: `upstream_tests` (curves, shapes, tools, external MIDI, MIDI files, bridge commands), `reaper_mock.lua`
+  (the script pack against a fake Reaper), `tracker_tests` (timing, step semantics, project files, every engine), `host_check` (loads the VST3 like a
   DAW: MIDI out on the beat grid and channels, tempo changes, loops, stop, thru, sound, live play, save / restore),
   `editor_shot`, and `make_app_project.mjs` (builds `tests/data/app_project.json` with the web app's own code).
 
@@ -149,7 +204,11 @@ JUCE 8.0.4 is fetched on the first configure (or pass `-DJUCE_DIR=`).
 `patch_stress` switches through all 5,257 factory presets of every engine while notes sound (plus every knob at both
 ends), built with AddressSanitizer / UBSan: no memory errors. (Version 1.0 could crash here: RESON-X and SPEC-DRIVE
 overran their voice buffers when a patch with a different number of modes arrived mid-note.)
-On Linux: `tracker_tests` 262 / 262 and `host_check` 29 / 29 pass (including automating `T01 A1 CUTOFF` from the
+Version 1.2 on Linux: `upstream_tests` 162 / 162, `tracker_tests` 262 / 262 and `host_check` 46 / 46 pass (the new
+checks: an external track sends its notes, program change and curve CCs with no audio, live input is forwarded to its
+channel, and a bridge command file rebuilds the song). The Reaper scripts pass 141 checks against a fake Reaper, and
+every command file they wrote is applied by the plug-in's own bridge code (358 checks).
+Version 1.1: `tracker_tests` 262 / 262 and `host_check` 29 / 29 pass (including automating `T01 A1 CUTOFF` from the
 host and from a pattern lane, and the lane's CC in MIDI OUT mode); every 10th preset of all 36 engines renders with no
 silence or NaN. The macOS and Windows builds run the same tests in CI (the Intel slice through Rosetta). Not tested:
 inside Reaper itself, and by ear.

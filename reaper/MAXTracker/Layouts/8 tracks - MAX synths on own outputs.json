@@ -1,0 +1,12 @@
+{
+  "format": "maxtracker-layout", "version": 1,
+  "name": "8 tracks: MAX synths, each on its own mixer track",
+  "about": "The built-in MAX synths play; each track's sound comes out of its own output pair to its own REAPER track for mixing.",
+  "layout": "multi", "steps": 16, "mode": "SYNTHS",
+  "tracks": [
+    { "name": "KICK", "audio": true }, { "name": "SNARE", "audio": true },
+    { "name": "HATS", "audio": true }, { "name": "PERC", "audio": true },
+    { "name": "BASS", "audio": true }, { "name": "STAB", "audio": true },
+    { "name": "PAD", "audio": true }, { "name": "LEAD", "audio": true }
+  ]
+}

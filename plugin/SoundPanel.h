@@ -4,6 +4,7 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include "ExtPanel.h"
 #include "PluginProcessor.h"
 
 class SoundPanel : public juce::Component {
@@ -46,7 +47,10 @@ private:
     juce::TextEditor name_;
     juce::ComboBox channel_, defaultInst_, target_box_, engine_;
     juce::Slider vol_, pan_;
-    juce::ToggleButton hold_{"HOLD NOTES"}, ownOut_{"OWN OUTPUT"};
+    juce::ToggleButton hold_{"HOLD NOTES"}, ownOut_{"OWN OUTPUT"}, external_{"EXTERNAL INSTRUMENT"};
+    std::unique_ptr<ExtPanel> ext_;
+    juce::Viewport extView_;
+    bool extOn_ = false;
     juce::TextButton preset_, prev_{"<"}, next_{">"}, savePatch_{"SAVE"}, loadSample_{"LOAD SAMPLE..."};
     std::unique_ptr<juce::AlertWindow> saveDialog_;
     juce::Viewport viewport_;
