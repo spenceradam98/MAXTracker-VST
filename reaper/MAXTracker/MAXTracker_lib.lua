@@ -15,11 +15,11 @@ local M = {}
 local r = reaper
 
 M.EXT = "MAXTracker"
-M.VERSION = "1.2.0"
+M.VERSION = "1.3.0"
 M.SEP = package.config:sub(1, 1) == "\\" and "\\" or "/"
 M.FX_MATCH = "MAX Tracker"           -- the plug-in's name, as REAPER lists it
 M.MAX_TRACKS = 16                    -- tracks in a tracker pattern
-M.MAX_LANES = 8                      -- automation lanes per track
+M.MAX_LANES = 32                     -- automation lanes per track (1.3; 8 before)
 M.MAX_LINKS = 16                     -- parameters linked per instrument by default
 local dir = debug.getinfo(1, "S").source:match("^@(.*[/\\])") or ""
 M.DIR = dir
@@ -581,6 +581,8 @@ function M.setup_single(tr, opts, done)
     { cmd = "track", track = 1, name = (track_name(tr) ~= "" and track_name(tr) or (ext.fxName or "MIDI")):sub(1, 32):upper(),
       midiChannel = 1, external = ext, lanesForParams = true },
   }
+  -- 1.3: every plug-in after the tracker with its real parameters, for the lane menus
+  cmds[#cmds + 1] = (M.catalog_command(tr, fx, nil))
   -- a fresh plug-in needs a moment before its bridge runs
   local function go()
     M.send_and_wait(id or M.bridge_id(tr, fx), cmds, function(st, m)
@@ -848,6 +850,167 @@ function M.curve_command(points, track, lane_or_param, opts)
   if type(lane_or_param) == "number" then c.lane = lane_or_param else c.param = lane_or_param end
   if opts.pattern then c.pattern = opts.pattern end
   return c
+end
+
+---------------------------------------------------------------- the bridge service (1.3)
+-- The plug-in can't see the plug-ins after it, so REAPER tells it: for each
+-- tracker track, the plug-ins its MIDI reaches (after the tracker on its own
+-- track, and on the tracks its MIDI channel is sent to), each with its real
+-- parameter list ("fxCatalog" command). The plug-in lists them in its lane
+-- menus; when you pick one, the plug-in gives it a CC and writes
+-- { fxParam, fxGuid, number } into its state file, and the service links that
+-- parameter to that CC (REAPER parameter link). The service runs while the
+-- Control Hub is open (its MAX Tracker page calls M.service_tick), or on its
+-- own with the "MAX Tracker - Bridge service" action.
+
+M.CATALOG_MAX_PARAMS = 1024   -- parameters listed per plug-in
+
+local function fx_guid(tr, fx)
+  if r.TrackFX_GetFXGUID then return r.TrackFX_GetFXGUID(tr, fx) or "" end
+  return ""
+end
+M.fx_guid = fx_guid
+
+-- the source channel of a MIDI send (0 = all, 1-16, nil = no MIDI)
+local function send_src_channel(tr, i)
+  local f = math.floor(r.GetTrackSendInfo_Value(tr, 0, i, "I_MIDIFLAGS") or 0)
+  local src = f & 31
+  if src == 31 then return nil end
+  return src
+end
+
+-- every plug-in tracker track `t` (1-based, MIDI channel ch) reaches:
+-- { { track = tr, fx = i, where = name } }
+function M.reachable_fx(hub, tracker_fx, t, ch, ntracks)
+  local out = {}
+  if not hub then return out end
+  -- after the tracker on its own track (input FX: the whole chain)
+  local start = (tracker_fx and tracker_fx < 0x1000000) and tracker_fx + 1 or 0
+  for i = start, r.TrackFX_GetCount(hub) - 1 do
+    if not M.is_tracker(hub, i) then out[#out + 1] = { track = hub, fx = i, where = track_name(hub), hub = true } end
+  end
+  -- the tracks this channel is sent to
+  for i = 0, r.GetTrackNumSends(hub, 0) - 1 do
+    local src = send_src_channel(hub, i)
+    if src and (src == 0 or src == ch) then
+      local dest = r.GetTrackSendInfo_Value(hub, 0, i, "P_DESTTRACK")
+      if dest and dest ~= 0 then
+        for k = 0, r.TrackFX_GetCount(dest) - 1 do
+          if not M.is_tracker(dest, k) then out[#out + 1] = { track = dest, fx = k, where = track_name(dest) } end
+        end
+      end
+    end
+  end
+  return out
+end
+
+-- one plug-in's real parameters: json array of [index, name] (generic slots left out)
+function M.param_list(tr, fx)
+  local list = json.array({})
+  for p = 0, r.TrackFX_GetNumParams(tr, fx) - 1 do
+    local _, n = r.TrackFX_GetParamName(tr, fx, p, "")
+    n = n or ""
+    if not generic(n) then list[#list + 1] = json.array({ p, n:sub(1, 48) }) end
+    if #list >= M.CATALOG_MAX_PARAMS then break end
+  end
+  return list
+end
+
+-- the fxCatalog command for the tracker on `hub`, given its state's tracks
+-- (or a guess: one track on channel 1). Returns cmd, signature.
+function M.catalog_command(hub, tracker_fx, state)
+  local tracks = (state and state.tracks and #state.tracks > 0) and state.tracks or { { track = 1, midiChannel = 1 } }
+  local cmd = { cmd = "fxCatalog", tracks = json.array({}) }
+  local sig = {}
+  for _, t in ipairs(tracks) do
+    local list = json.array({})
+    for _, e in ipairs(M.reachable_fx(hub, tracker_fx, t.track, t.midiChannel or t.track, #tracks)) do
+      local g = fx_guid(e.track, e.fx)
+      local params = M.param_list(e.track, e.fx)
+      local name = fx_name(e.track, e.fx)
+      list[#list + 1] = { name = name:sub(1, 64), guid = g, where = e.where, params = params }
+      sig[#sig + 1] = t.track .. ":" .. g .. ":" .. name .. ":" .. #params
+    end
+    cmd.tracks[#cmd.tracks + 1] = { track = t.track, fx = list }
+  end
+  return cmd, table.concat(sig, "|")
+end
+
+-- the plug-in (track, fx index) with this GUID, searched where the tracker's MIDI goes first
+function M.fx_by_guid(guid, near)
+  if not guid or guid == "" then return nil end
+  for _, e in ipairs(near or {}) do
+    if fx_guid(e.track, e.fx) == guid then return e.track, e.fx, e end
+  end
+  for t = 0, r.CountTracks(0) - 1 do
+    local tr = r.GetTrack(0, t)
+    for i = 0, r.TrackFX_GetCount(tr) - 1 do
+      if fx_guid(tr, i) == guid then return tr, i end
+    end
+  end
+  return nil
+end
+
+-- is parameter p of (tr, fx) linked to this CC already?
+function M.is_linked(tr, fx, p, cc)
+  local k = "param." .. p .. ".plink."
+  local _, act = r.TrackFX_GetNamedConfigParm(tr, fx, k .. "active")
+  local _, eff = r.TrackFX_GetNamedConfigParm(tr, fx, k .. "effect")
+  local _, msg2 = r.TrackFX_GetNamedConfigParm(tr, fx, k .. "midi_msg2")
+  return act == "1" and tonumber(eff) == -100 and tonumber(msg2) == cc
+end
+
+-- links every parameter the tracker picked from a plug-in's list to its CC.
+-- Returns how many links it made.
+function M.reconcile_links(hub, tracker_fx, state)
+  if not state or not state.tracks then return 0 end
+  local made = 0
+  local multi = #state.tracks > 1
+  for _, t in ipairs(state.tracks) do
+    local ext = t.external
+    if ext and ext.params then
+      local near = M.reachable_fx(hub, tracker_fx, t.track, t.midiChannel or t.track, #state.tracks)
+      for _, p in ipairs(ext.params) do
+        if p.fxGuid and p.fxGuid ~= "" and p.fxParam and p.fxParam >= 0 and (p.kind or "CC") == "CC" and p.number then
+          local tr, fx, e = M.fx_by_guid(p.fxGuid, near)
+          if tr and not M.is_linked(tr, fx, p.fxParam, p.number) then
+            -- on the tracker's own track several tracker tracks share the chain: listen to this track's channel only
+            local chan = (multi and e and e.hub) and (t.midiChannel or t.track) or 0
+            if M.link_param(tr, fx, p.fxParam, p.number, chan) then made = made + 1 end
+          end
+        end
+      end
+    end
+  end
+  return made
+end
+
+M._sig = M._sig or {}
+M._last_tick = M._last_tick or 0
+-- one pass over every tracker in the project: catalogues when they changed or
+-- were asked for, then the links. Cheap enough to call a few times a second.
+function M.service_tick(force)
+  local now = r.time_precise()
+  if not force and now - M._last_tick < 0.5 then return end
+  M._last_tick = now
+  local did = { catalogs = 0, links = 0, trackers = 0 }
+  for _, e in ipairs(M.all_trackers()) do
+    if e.id then
+      did.trackers = did.trackers + 1
+      local st = M.read_state(e.id)
+      if st then
+        local cmd, sig = M.catalog_command(e.track, e.fx, st)
+        if st.wantCatalog or M._sig[e.id] ~= sig then
+          if M.send(e.id, { cmd }) then
+            M._sig[e.id] = sig
+            did.catalogs = did.catalogs + 1
+          end
+        end
+        did.links = did.links + M.reconcile_links(e.track, e.fx, st)
+      end
+    end
+  end
+  return did
 end
 
 return M

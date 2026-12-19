@@ -92,6 +92,10 @@ Step stepFromJson(const J& j) {
     readFx(j, "fx2", s.fx2);
     s.fv1 = lane("fxVal1", 0, 127);
     s.fv2 = lane("fxVal2", 0, 127);
+    readFx(j, "fx3", s.fx3);
+    readFx(j, "fx4", s.fx4);
+    s.fv3 = lane("fxVal3", 0, 127);
+    s.fv4 = lane("fxVal4", 0, 127);
     // chord: "SYMBOL|0.4.7"
     const auto ch = str(j, "chord");
     if (!ch.empty()) {
@@ -136,6 +140,11 @@ J stepToJson(const Step& s) {
     lane("fxVal1", s.fv1);
     if (s.fx2[0]) j["fx2"] = std::string(s.fx2); else j["fx2"] = nullptr;
     lane("fxVal2", s.fv2);
+    // FX3 / FX4 only when used (the web app has two FX lanes and leaves these keys alone)
+    if (s.fx3[0]) j["fx3"] = std::string(s.fx3);
+    if (s.fv3 >= 0) j["fxVal3"] = s.fv3;
+    if (s.fx4[0]) j["fx4"] = std::string(s.fx4);
+    if (s.fv4 >= 0) j["fxVal4"] = s.fv4;
     if (s.chordN >= 2) {
         std::string iv;
         for (int i = 0; i < s.chordN; ++i) iv += (i ? "." : "") + std::to_string(int(s.chord[size_t(i)]));
@@ -145,7 +154,9 @@ J stepToJson(const Step& s) {
         if (s.drums[size_t(d)]) j[kDrumVoiceTable[d].lane] = int(s.drums[size_t(d)]);
     if (std::any_of(s.au.begin(), s.au.end(), [](int16_t v) { return v >= 0; })) {
         J a = J::array();
-        for (auto v : s.au) { if (v < 0) a.push_back(nullptr); else a.push_back(v); }
+        int last = kAutoLanes - 1;  // up to the last lane with a value
+        while (last > 0 && s.au[size_t(last)] < 0) --last;
+        for (int k = 0; k <= last; ++k) { const auto v = s.au[size_t(k)]; if (v < 0) a.push_back(nullptr); else a.push_back(v); }
         j["auto"] = a;
     }
     return j;
@@ -229,7 +240,7 @@ J slotToJson(const Sound& snd) {
 // ---- Step ----------------------------------------------------------------------------------------------------------
 bool Step::empty() const {
     return note == kNoteEmpty && inst < 0 && vol < 0 && pr < 0 && cc1 < 0 && ccv1 < 0 && cc2 < 0 && ccv2 < 0 && !fx1[0] &&
-           !fx2[0] && fv1 < 0 && fv2 < 0 && !hasDrums() && std::all_of(au.begin(), au.end(), [](int16_t v) { return v < 0; });
+           !fx2[0] && fv1 < 0 && fv2 < 0 && !fx3[0] && !fx4[0] && fv3 < 0 && fv4 < 0 && !hasDrums() && std::all_of(au.begin(), au.end(), [](int16_t v) { return v < 0; });
 }
 bool Step::hasDrums() const {
     for (auto d : drums)
@@ -239,6 +250,8 @@ bool Step::hasDrums() const {
 int Step::fx(const char* code) const {
     if (fx1[0] == code[0] && fx1[1] == code[1]) return fv1 < 0 ? 0 : fv1;
     if (fx2[0] == code[0] && fx2[1] == code[1]) return fv2 < 0 ? 0 : fv2;
+    if (fx3[0] == code[0] && fx3[1] == code[1]) return fv3 < 0 ? 0 : fv3;
+    if (fx4[0] == code[0] && fx4[1] == code[1]) return fv4 < 0 ? 0 : fv4;
     return -1;
 }
 
@@ -551,10 +564,67 @@ J extToJson(const ExtTarget& x) {
     for (const auto& p : x.params) {
         J pj{{"name", p.name}, {"kind", extKindName(p.kind)}, {"number", p.number}};
         if (p.fxParam >= 0) pj["fxParam"] = p.fxParam;
+        if (!p.fxGuid.empty()) pj["fxGuid"] = p.fxGuid;
         ps.push_back(pj);
     }
-    return {{"enabled", x.enabled}, {"fxName", x.fxName}, {"preset", x.preset}, {"program", x.program}, {"bankMsb", x.bankMsb},
-            {"params", ps}};
+    J j{{"enabled", x.enabled}, {"fxName", x.fxName}, {"preset", x.preset}, {"program", x.program}, {"bankMsb", x.bankMsb}, {"params", ps}};
+    if (!x.reach.empty()) {
+        J r = J::array();
+        for (const auto& f : x.reach) {
+            J pl = J::array();
+            for (const auto& [i, n] : f.params) pl.push_back(J::array({i, n}));
+            r.push_back({{"name", f.name}, {"guid", f.guid}, {"where", f.where}, {"params", pl}});
+        }
+        j["reach"] = r;
+    }
+    return j;
+}
+
+std::vector<FxPlugin> reachFromJson(const J& a) {
+    std::vector<FxPlugin> out;
+    if (!a.is_array()) return out;
+    for (const auto& fj : a) {
+        if (!fj.is_object() || out.size() >= 64) continue;
+        FxPlugin f;
+        f.name = str(fj, "name");
+        f.guid = str(fj, "guid");
+        f.where = str(fj, "where");
+        if (auto ps = fj.find("params"); ps != fj.end() && ps->is_array())
+            for (const auto& p : *ps) {
+                if (f.params.size() >= 4096) break;
+                if (p.is_array() && p.size() >= 2 && p[0].is_number() && p[1].is_string()) f.params.emplace_back(p[0].get<int>(), p[1].get<std::string>());
+                else if (p.is_object()) f.params.emplace_back(num(p, "index", -1), str(p, "name"));
+            }
+        out.push_back(std::move(f));
+    }
+    return out;
+}
+
+int ExtTarget::paramFor(const FxPlugin& fx, int fxParam, const std::string& name) {
+    for (size_t i = 0; i < params.size(); ++i)
+        if (params[i].fxParam == fxParam && (params[i].fxGuid == fx.guid || (params[i].fxGuid.empty() && reach.size() <= 1))) {
+            params[i].fxGuid = fx.guid;
+            enabled = true;
+            return int(i);
+        }
+    if (int(params.size()) >= kMaxExtParams) return -1;
+    std::vector<bool> used(128, false);
+    for (const auto& p : params)
+        if (p.kind == ExtParam::CC && p.number >= 0 && p.number < 128) used[size_t(p.number)] = true;
+    for (int cc : extFreeCcs())
+        if (!used[size_t(cc)]) {
+            ExtParam p;
+            p.name = name.substr(0, 32);
+            p.kind = ExtParam::CC;
+            p.number = cc;
+            p.fxParam = fxParam;
+            p.fxGuid = fx.guid;
+            params.push_back(p);
+            enabled = true;
+            if (fxName.empty()) fxName = fx.name.substr(0, 32);
+            return int(params.size()) - 1;
+        }
+    return -1;
 }
 
 ExtTarget extFromJson(const J& j) {
@@ -574,9 +644,93 @@ ExtTarget extFromJson(const J& j) {
             const int maxNum = p.kind == ExtParam::NRPN ? 16383 : p.kind == ExtParam::CC14 ? 31 : 127;
             p.number = clampi(num(pj, "number", 0), 0, maxNum);
             p.fxParam = num(pj, "fxParam", -1);
+            p.fxGuid = str(pj, "fxGuid");
             x.params.push_back(p);
         }
+    if (auto r = j.find("reach"); r != j.end()) x.reach = reachFromJson(*r);
     return x;
+}
+
+// ---- the CONTROLLER matrix ------------------------------------------------------------------------------------------
+const char* ctlKindName(CtlControl::Kind k) {
+    switch (k) { case CtlControl::Fader: return "FADER"; case CtlControl::Knob: return "KNOB"; case CtlControl::Button: return "BUTTON";
+                 case CtlControl::Pad: return "PAD"; default: return "?"; }
+}
+const char* ctlModeName(CtlControl::Mode m) {
+    switch (m) { case CtlControl::Absolute: return "ABSOLUTE"; case CtlControl::Toggle: return "TOGGLE";
+                 case CtlControl::Momentary: return "MOMENTARY"; case CtlControl::Velocity: return "VELOCITY"; default: return "?"; }
+}
+
+ControllerMap ControllerMap::max49() {
+    ControllerMap m;
+    m.device = "Akai MAX49";
+    for (int kind = 0; kind < CtlControl::KindCount; ++kind)
+        for (int i = 0; i < 8; ++i) {
+            CtlControl c;
+            c.kind = CtlControl::Kind(kind);
+            c.name = std::string(ctlKindName(c.kind)) + " " + std::to_string(i + 1);
+            c.mode = kind == CtlControl::Button ? CtlControl::Toggle : kind == CtlControl::Pad ? CtlControl::Velocity : CtlControl::Absolute;
+            m.controls.push_back(std::move(c));
+        }
+    return m;
+}
+
+int ControllerMap::find(uint8_t status, int number) const {
+    const int type = status & 0xF0, ch = (status & 0x0F) + 1;
+    const CtlControl::Msg want = type == 0xB0 ? CtlControl::CC : (type == 0x90 || type == 0x80) ? CtlControl::Note : CtlControl::None;
+    if (want == CtlControl::None) return -1;
+    for (size_t i = 0; i < controls.size(); ++i) {
+        const auto& c = controls[i];
+        if (c.msg == want && c.number == number && (c.channel == 0 || c.channel == ch)) return int(i);
+    }
+    return -1;
+}
+
+J controllerToJson(const ControllerMap& m) {
+    J cs = J::array();
+    for (const auto& c : m.controls) {
+        J tj = J::array();
+        for (const auto& t : c.targets) tj.push_back({{"track", t.track + 1}, {"param", t.param}, {"lo", t.lo}, {"hi", t.hi}});
+        cs.push_back({{"name", c.name}, {"kind", ctlKindName(c.kind)}, {"msg", c.msg == CtlControl::CC ? "CC" : c.msg == CtlControl::Note ? "NOTE" : ""},
+                      {"channel", c.channel}, {"number", c.number}, {"mode", ctlModeName(c.mode)}, {"targets", tj}});
+    }
+    return {{"device", m.device}, {"absorb", m.absorb}, {"controls", cs}};
+}
+
+ControllerMap controllerFromJson(const J& j) {
+    ControllerMap m;
+    if (!j.is_object()) return ControllerMap::max49();
+    m.device = str(j, "device", m.device);
+    m.absorb = !j.contains("absorb") || flag(j, "absorb");
+    if (auto cs = j.find("controls"); cs != j.end() && cs->is_array())
+        for (const auto& cj : *cs) {
+            if (!cj.is_object() || m.controls.size() >= 256) continue;
+            CtlControl c;
+            c.name = str(cj, "name");
+            const auto kind = str(cj, "kind");
+            for (int k = 0; k < CtlControl::KindCount; ++k)
+                if (kind == ctlKindName(CtlControl::Kind(k))) c.kind = CtlControl::Kind(k);
+            const auto msg = str(cj, "msg");
+            c.msg = msg == "CC" ? CtlControl::CC : msg == "NOTE" ? CtlControl::Note : CtlControl::None;
+            c.channel = clampi(num(cj, "channel", 0), 0, 16);
+            c.number = num(cj, "number", -1);
+            if (c.number > 127) c.number = -1;
+            const auto mode = str(cj, "mode");
+            for (int k = 0; k < CtlControl::ModeCount; ++k)
+                if (mode == ctlModeName(CtlControl::Mode(k))) c.mode = CtlControl::Mode(k);
+            if (auto ts = cj.find("targets"); ts != cj.end() && ts->is_array())
+                for (const auto& tj : *ts) {
+                    if (!tj.is_object()) continue;
+                    CtlTarget t;
+                    t.track = clampi(num(tj, "track", 1), 1, kMaxTracks) - 1;
+                    t.param = str(tj, "param");
+                    t.lo = float(std::max(0.0, std::min(1.0, numd(tj, "lo", 0))));
+                    t.hi = float(std::max(0.0, std::min(1.0, numd(tj, "hi", 1))));
+                    if (!t.param.empty()) c.targets.push_back(t);
+                }
+            m.controls.push_back(std::move(c));
+        }
+    return m;
 }
 
 // ---- project files -------------------------------------------------------------------------------------------------
@@ -592,7 +746,11 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
     s.bpm = std::max(20.0, std::min(999.0, numd(j, "bpm", 120)));
     s.songMode = str(j, "playMode") == "song";
     s.masterVolume = float(std::max(0.0, std::min(2.0, numd(j, "masterVolume", 1.0))));
-    if (auto pl = j.find("plugin"); pl != j.end() && pl->is_object()) s.currentPattern = num(*pl, "currentPattern", 0);
+    if (auto pl = j.find("plugin"); pl != j.end() && pl->is_object()) {
+        s.currentPattern = num(*pl, "currentPattern", 0);
+        s.layout = str(*pl, "layout");
+        if (auto c = pl->find("controller"); c != pl->end() && c->is_object()) s.controller = controllerFromJson(*c);
+    }
 
     // tracks
     int trackCount = 0;
@@ -729,7 +887,7 @@ Song songFromJson(const J& j, std::vector<std::string>* warn) {
             }
         }
         if (dropped && warn)
-            warn->push_back("Track " + std::to_string(t + 1) + ": some macro lane automation has no parameter here (or more than 8 lanes) and was left out");
+            warn->push_back("Track " + std::to_string(t + 1) + ": some macro lane automation has no parameter here (or more than 32 lanes) and was left out");
     }
 
     for (const char* k : {"format", "version", "savedAt", "bpm", "playMode", "masterVolume", "patterns", "song", "bank", "tracks", "plugin"})
@@ -817,6 +975,8 @@ J songToJson(const Song& s) {
     }
     j["tracks"] = tracks;
     j["plugin"] = {{"currentPattern", s.currentPattern}, {"bankPresets", bankPresets}};
+    if (!s.layout.empty()) j["plugin"]["layout"] = s.layout;
+    j["plugin"]["controller"] = controllerToJson(s.controller);
     return j;
 }
 

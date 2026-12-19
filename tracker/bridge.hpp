@@ -22,6 +22,7 @@ struct BridgeInfo {
     bool lastOk = true;
     std::string lastMessage;
     std::string version;       // the plugin's version
+    bool wantCatalog = false;  // the editor asked for the plug-ins' parameter lists (REFRESH): the service sends them now
 };
 
 /// The state file's contents.
@@ -33,6 +34,7 @@ struct BridgeResult {
     bool soundsChanged = false; // a sound changed (the plugin rebuilds its instruments)
     bool replaced = false;      // the song was replaced (new layout)
     int mode = -1;              // a MODE to switch to (0..2), -1 = no change
+    bool catalog = false;       // plug-in parameter lists arrived (fxCatalog)
     int seq = 0;
 };
 

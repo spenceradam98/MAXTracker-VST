@@ -51,8 +51,20 @@ public:
     /// Notes played in on the MIDI input while recording is armed (the editor writes them at the cursor).
     bool popRecordedNote(int& note, int& velocity);
 
-    // ---- automation lanes as host parameters: "T01 A1 CUTOFF" ... (16 tracks x 8 lanes) ----
-    static constexpr int kHostAutoParams = mt::kMaxTracks * mt::kAutoLanes;
+    // ---- automation lanes as host parameters: "T01 A1 CUTOFF" ... (16 tracks x lanes 1-8, and track 1's lanes 9-32
+    // for the 1-track tracker). Lanes past those play and record as usual; they just have no host parameter. ----
+    static constexpr int kHostLanes = 8;
+    static constexpr int kHostAutoParams = mt::kMaxTracks * kHostLanes + (mt::kAutoLanes - kHostLanes);
+    /// The host parameter index (into the lanes' parameters) of lane k of track t, or -1 when it has none.
+    static int hostLaneIndex(int t, int k) {
+        if (t < 0 || t >= mt::kMaxTracks || k < 0 || k >= mt::kAutoLanes) return -1;
+        if (k < kHostLanes) return t * kHostLanes + k;
+        return t == 0 ? mt::kMaxTracks * kHostLanes + (k - kHostLanes) : -1;
+    }
+    static void hostLaneOf(int index, int& t, int& k) {
+        if (index < mt::kMaxTracks * kHostLanes) { t = index / kHostLanes; k = index % kHostLanes; }
+        else { t = 0; k = kHostLanes + index - mt::kMaxTracks * kHostLanes; }
+    }
     /// A knob of track t's sound moved in the editor: if a lane of t drives `paramId`, its host parameter follows
     /// (phase 0 = grab, 1 = move, 2 = release), so the host can record automation.
     void touchAutoParam(int track, const std::string& paramId, double norm, int phase);
@@ -69,6 +81,26 @@ public:
     /// Applies a bridge command now (what the script's command file does). Returns the result.
     mt::BridgeResult runBridgeCommand(const nlohmann::ordered_json& cmd);
     void writeBridgeState();
+
+    /// The editor wants the plug-ins' parameter lists (REFRESH in a lane menu): the Reaper bridge service sends them.
+    void requestCatalog() { bridgeInfo_.wantCatalog = true; writeBridgeState(); }
+    bool catalogRequested() const { return bridgeInfo_.wantCatalog; }
+
+    // ---- the CONTROLLER matrix (Akai MAX49 → lanes) ----
+    /// Arm MIDI learn for control i of the matrix (-1 = off): the next CC or note on the MIDI input is learned for it.
+    std::atomic<int> learnControl{-1};
+    static constexpr int kLearnForLane = -2;
+    /// Learn for a lane: the next control moved is mapped to lane `paramId` of track t (it takes a free slot of the
+    /// matrix of its kind, or the slot that already has that message).
+    void learnFor(int track, const std::string& paramId) { learnFor_ = {track, paramId}; learnControl.store(kLearnForLane); }
+    std::string controllerName() const { std::string n; read([&](const mt::Song& s) { n = s.controller.device; }); return n; }
+    /// The cursor row in the editor (where controller moves are recorded while stopped).
+    std::atomic<int> cursorRow{0};
+    struct CtlMove { int control = -1, value = 0; uint8_t status = 0; int number = 0; bool learned = false; };
+    /// The last controller moves (for the matrix's meters): control index and value, newest last. Message thread.
+    std::vector<CtlMove> recentCtl;
+    std::atomic<int> ctlVersion{0};
+    juce::String lastLearned;  // the control the last lane learn mapped ("FADER 3"), for the status line
 
     /// The editor moved an external parameter's slider: its MIDI goes out now (every mode), and its lane's host
     /// parameter follows if a lane drives it.
@@ -121,6 +153,9 @@ private:
     class BridgeParam;
     class BridgeTimer;
     void pollBridge();
+    void drainController();  // message thread: controller moves → host parameters, recording, learning
+    /// Audio thread: a MIDI message from the controller. True when the matrix took it (it goes no further).
+    bool controllerMidi(const juce::MidiMessage& m, bool sound, bool midiOut, juce::MidiBuffer& out, int offset);
     void claimBridgeId(int id);
     mutable juce::SpinLock lock_;
     juce::CriticalSection buildLock_;  // one rack build at a time (editor edits, host prepareToPlay, state restore)
@@ -169,6 +204,9 @@ private:
     struct PreviewOff { int track, slot, note; int samplesLeft; };
     std::vector<PreviewOff> previewOffs_;
     struct ExtSend { int track, index; float norm; };
+    std::pair<int, std::string> learnFor_{-1, {}};
+    juce::AbstractFifo ctlFifo_{512};
+    std::array<CtlMove, 512> ctlMoves_{};
     juce::AbstractFifo extFifo_{256};
     std::array<ExtSend, 256> extSends_{};
     // recorded notes (audio → editor)

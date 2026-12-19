@@ -68,6 +68,7 @@ void applyExternal(Track& tr, const J& x) {
                 p.name = gets(pj, "name");
                 p.kind = extKindFromName(gets(pj, "kind", "CC"));
                 p.fxParam = geti(pj, "fxParam", -1);
+                p.fxGuid = gets(pj, "fxGuid");
             } else continue;
             const bool given = pj.is_object() && pj.contains("number");
             if (given) {
@@ -95,7 +96,7 @@ bool applyLanes(Song& s, int t, const J& lanes, std::string& msg) {
     auto& tr = s.tracks[size_t(t)];
     tr.autoParams.clear();
     for (const auto& l : lanes) {
-        if (int(tr.autoParams.size()) >= kAutoLanes) { msg += " (only 8 lanes per track)"; break; }
+        if (int(tr.autoParams.size()) >= kAutoLanes) { msg += " (only 32 lanes per track)"; break; }
         std::string id;
         if (l.is_number()) id = extParamId(l.get<int>());        // an external parameter by index
         else if (l.is_string()) {
@@ -162,17 +163,40 @@ void one(Song& s, const J& c, BridgeResult& r) {
         } else {
             const int steps = std::max(1, std::min(kMaxSteps, geti(c, "steps", 16)));
             const double bpm = s.bpm;
+            auto ctl = std::move(s.controller);  // the controller matrix belongs to the rig, not the song
             s = ext ? Song::externalLayout(n, steps) : Song::blank(n, steps);
             s.bpm = bpm;
+            s.controller = std::move(ctl);
             if (lay == "single") s.tracks[0].midiChannel = 1;
             r.replaced = true;
         }
+        s.layout = lay == "single" && n == 1 ? "single" : "";
         if (c.contains("mode")) {
             const std::string m = gets(c, "mode");
             for (int i = 0; i < 3; ++i)
                 if (lower(m) == lower(kModes[i])) r.mode = i;
         }
         r.message += "Layout: " + std::to_string(n) + (n == 1 ? " track" : " tracks") + (ext ? " driving external instruments. " : ". ");
+    } else if (cmd == "fxCatalog") {
+        // the bridge service read the plug-ins each track's MIDI reaches: {tracks: [{track, fx: [{name, guid, where, params}]}]}
+        int n = 0, np = 0;
+        if (auto l = c.find("tracks"); l != c.end() && l->is_array())
+            for (const auto& tj : *l) {
+                const int t = trackIndex(s, tj);
+                if (t < 0) continue;
+                auto& tr = s.tracks[size_t(t)];
+                tr.ext.reach = reachFromJson(tj.value("fx", J::array()));
+                for (const auto& f : tr.ext.reach) np += int(f.params.size());
+                // a parameter picked earlier from a plug-in that moved keeps its link by GUID; names follow renames
+                for (auto& p : tr.ext.params)
+                    for (const auto& f : tr.ext.reach)
+                        if (!p.fxGuid.empty() && p.fxGuid == f.guid)
+                            for (const auto& [i, nm] : f.params)
+                                if (i == p.fxParam && !nm.empty()) p.name = nm.substr(0, 32);
+                ++n;
+            }
+        r.catalog = true;
+        r.message += "Read " + std::to_string(np) + " plug-in parameters for " + std::to_string(n) + (n == 1 ? " track. " : " tracks. ");
     } else if (cmd == "track") {
         const int t = trackIndex(s, c);
         if (t < 0) { r.ok = false; r.message += "No track " + std::to_string(geti(c, "track", 0)) + ". "; return; }
@@ -301,6 +325,8 @@ J bridgeState(const Song& s, const BridgeInfo& info) {
     j["patterns"] = int(s.patterns.size());
     j["currentPattern"] = s.currentPattern + 1;
     j["songMode"] = s.songMode;
+    j["layout"] = s.layout.empty() ? std::string("multi") : s.layout;
+    j["wantCatalog"] = info.wantCatalog;
     J tracks = J::array();
     for (int t = 0; t < s.trackCount(); ++t) {
         const auto& tr = s.tracks[size_t(t)];
