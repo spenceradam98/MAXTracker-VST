@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "AutomationBox.h"
+#include "ControllerMatrix.h"
 #include "PatternGrid.h"
 #include "PluginProcessor.h"
 #include "SoundPanel.h"
@@ -16,6 +17,8 @@ public:
     void resized() override;
     /// Shows / hides the AUTOMATION box (the AUTOMATION button).
     void showAutomation(bool on);
+    /// Shows / hides the CONTROLLER matrix (the MAX49 button).
+    void showController(bool on);
 
 private:
     class OrderStrip;
@@ -42,7 +45,9 @@ private:
     std::unique_ptr<OrderStrip> order_;
     AutomationBox autoBox_;
     std::unique_ptr<MidiDrag> midiDrag_;
-    juce::TextButton autoBtn_{"AUTOMATION"};
+    juce::TextButton autoBtn_{"AUTOMATION"}, ctlBtn_{"MAX49"};
+    ControllerMatrix ctl_;
+    bool ctlShown_ = false, wasSingle_ = false;
     bool autoShown_ = false;
     int autoTrack_ = -1, autoPattern_ = -1, autoLane_ = -2;
     juce::TooltipWindow tooltips_{this, 600};

@@ -1,4 +1,4 @@
-# MAX Tracker 1.2 and the Control Hub: integration spec
+# MAX Tracker 1.3 and the Control Hub: integration spec
 
 What the Control Hub (the "VSTs" project's ReaPack) needs to call and expose so MAX Tracker is part of its layout.
 Everything on the MAX Tracker side is done and tested: the plug-in's bridge (`tracker/bridge.*`), the script pack
@@ -64,6 +64,19 @@ callbacks run from `reaper.defer` once the plug-in has applied the change (or af
 | `mode` | `mode` |
 | `tempo` | `bpm` (the tracker's own tempo when not following the host) |
 | `ping` | nothing |
+| `fxCatalog` | 1.3. `tracks: [ { track, fx: [ { name, guid, where, params: [[index, name], ...] } ] } ]`: the plug-ins each tracker track's MIDI reaches, with their real parameters (the lane menus list them). Replaces the track's list. |
+
+### 1.3: the bridge service
+- The state file also has `"layout": "single" | "multi"` and `"wantCatalog": true` while the editor asks for the
+  plug-ins' parameter lists (cleared when an `fxCatalog` arrives). External parameters picked from those lists carry
+  `"fxGuid"` and `"fxParam"`.
+- `MT.service_tick(force)` (`MAXTracker_lib.lua`): for every tracker in the project, sends `fxCatalog` when the plug-ins
+  changed or the plug-in asked, and links every external parameter that has an `fxGuid` to its CC (parameter link from
+  MIDI; channel 0, or the tracker track's channel for plug-ins on the tracker's own track in a multi-track layout).
+  Throttled to twice a second; cheap. The MAX Tracker page calls it from `pg.status`, so the hub is the service while
+  it is open. `MAX Tracker - Bridge service.lua` runs it in a deferred loop otherwise (a toggle).
+- `MT.catalog_command(hub, fx, state)`, `MT.reachable_fx(hub, fx, track, channel)`, `MT.reconcile_links(hub, fx, state)`
+  are there for the hub's own use. `setup_single` sends the catalogue with the setup.
 
 Free CCs (both sides use the same list): 3, 5, 9, 12-31, 70-95, 102-119, skipping bank, mod, breath, foot, data,
 volume, balance, pan, expression, all LSBs, pedals, NRPN/RPN and channel-mode messages.

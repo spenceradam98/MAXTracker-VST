@@ -98,16 +98,73 @@ The same menu deletes a user patch (to the trash) or shows the folder. One `.jso
 - Windows: `%APPDATA%\MAX Tracker\Patches\<engine>\`
 
 ## Automation lanes
-Each track can have up to 8 **automation lanes** (A1-A8, purple, after FX2). Each one drives one knob of the track's
+Each track can have up to 32 **automation lanes** (A1-A32, purple, after the FX lanes). Each one drives one knob of the track's
 sound (the sound it PLAYS): add one with the **+** at the end of the track's lane-name row, the **+A** button next to
 a knob in the side panel, or the track header's right-click menu. Type values 000-127 into the lane (they sweep the
 knob's whole range), or arm **REC** and move the knob: the values are written into the lane on the playing row (or the
 cursor row when stopped), and a lane is added for the knob if it has none.
 
-Every lane is also a **Reaper parameter**, named after what it drives (`T01 A1 CUTOFF`, `T03 A2 RESONANCE`...), so
+Lanes 1-8 of every track, and lanes 9-32 of track 1 (the 1-track tracker), are also **Reaper parameters**, named
+after what they drive (`T01 A1 CUTOFF`, `T03 A2 RESONANCE`, `T01 A12 DECAY`...), so
 you can draw or record Reaper automation for it, and use Reaper's own MIDI learn / parameter modulation on it. With
 the track's automation mode on Write / Touch / Latch, moving a knob that has a lane records Reaper automation.
 In MIDI OUT mode a lane's values also go out as the parameter's MIDI CC (when the engine has one).
+
+## Lane tools: right-click a lane name
+Every lane name opens its own tools, like the lane headers of the MAX Tracker app:
+- **Value lanes** (VOL, the FX values, A1-A32): QUICK TOOLS (ramp, scale 50%, flip), **Ramp whole lane** (linear,
+  exponential, logarithmic, S-curve, up or down, or over the selected rows), **Depth / offset** (x0.5, x1.5, +10, -10),
+  **Fill** (one value everywhere, every 2 / 4 / 8 / 16 steps, off-beats, random), **Move** (rotate, reverse).
+- **NOTE**: transpose (±1, ±12, ±24), shift, reverse, invert, double, add / remove note-offs, fold into one octave,
+  **Snap to scale** (12 roots x 13 scales), velocity (set, random, humanize).
+- **Automation lanes** also get **Curve** (draw it in the AUTOMATION box, any of the 28 shapes over the pattern, LFOs at
+  1-16 cycles, reshape, bake into steps, a curve from the steps, clear), **Drive another parameter**, **Drive a plug-in
+  parameter** (the real parameters of the plug-ins after the tracker, below) and **MAX49 / controller** (learn a
+  control for this lane, or tick any of the matrix's controls).
+- **FX lanes**: a command on every step, what the commands do, and **the plug-in's parameters**: pick one and it gets
+  a new automation lane (the FX lanes hold commands, so a knob gets a lane).
+- The track name's menu has the NOTE tools too, **Add a lane for a plug-in parameter**, **Lanes for every linked
+  parameter**, **Read the plug-ins' parameters from Reaper** and the CONTROLLER matrix.
+
+## FX3 and FX4
+Steps have four FX command lanes. FX1 and FX2 are the app's; FX3 and FX4 are the plugin's own (saved as `fx3` /
+`fxVal3`... in the project, which the web app leaves alone). The 1-track tracker shows all four; otherwise the FX2
+button shows FX2.
+
+## The 1-track tracker
+When the Control Hub (or **NEW > 1-track tracker**, or the `layout single` bridge command) sets the tracker up for one
+track, the editor turns into a one-track view: all four FX lanes, wider lane columns with each parameter's full name
+over three lines, up to 32 lanes (they scroll sideways with Shift + wheel, or follow the cursor), and the side panel
+for the plug-in it drives.
+
+![The 1-track tracker driving Vital and ValhallaRoom](docs/single-track.png)
+
+## The plug-ins' real parameters (Reaper)
+A plug-in can't see the plug-ins next to it, so Reaper tells the tracker. The **bridge service** reads, for every
+tracker track, the plug-ins its MIDI reaches (after MAX Tracker on its own track, and on the tracks its MIDI channel is
+sent to) with each one's real parameter list, and sends them to the plug-in. They appear in the lane menus. Pick one
+and the tracker gives it a free CC and a lane; the service links that parameter to that CC (Reaper parameter
+modulation, Link from MIDI), so the lane, its curve, the lane's Reaper parameter and the MAX49 all move the real knob.
+The service runs while the **Control Hub** is open (its MAX Tracker page), or on its own with the
+**MAX Tracker - Bridge service** action (a toggle; add it to `Scripts/__startup.lua` to start it with Reaper).
+The list is saved with the song, so it is still there when Reaper isn't.
+
+## The CONTROLLER matrix (Akai MAX49)
+**MAX49** (next to AUTOMATION) opens a matrix: one row per control of the controller (the MAX49's 8 faders, 8 knobs,
+8 buttons and 8 pads, as many more as you learn), one column per tracker track. A cell picks which of that track's lanes
+the control moves, with a range (full, half, inverted...); a control can move lanes on every track at once. Click a
+control's name to **learn** it (or **LEARN ALL**: move each control in turn), set its mode (**ABSOLUTE** for faders and
+knobs, **TOGGLE** or **MOMENTARY** for buttons, **VELOCITY** for pads), channel, or CC by hand.
+When a learned control moves:
+- the lanes it drives move their parameter: a MAX engine's knob, or the plug-in's linked CC on the track's channel,
+  so the tracker is the bridge between the controller and every plug-in it drives,
+- the lanes' Reaper parameters follow (Write / Touch / Latch records them),
+- with **REC** armed the value is written into the lane (on the playing row, or the cursor row when stopped),
+- with **ABSORB** on, the message stops there (it doesn't also play the track or pass through MIDI THRU).
+The matrix is saved with the song and kept when the bridge builds a new layout. Right-click a lane name > MAX49 /
+controller > **Learn** maps whatever you move next straight to that lane.
+
+![The CONTROLLER matrix](docs/controller-matrix.png)
 
 ## Selecting, copying and pasting
 - Click a **track's name** to select the whole track (Shift+click: a range of tracks); click a **lane name** (NOTE, VOL,
@@ -115,8 +172,8 @@ In MIDI OUT mode a lane's values also go out as the parameter's MIDI CC (when th
 - A single copied lane pastes into the cursor's lane when it holds the same kind of value: FX1 into FX2, A1 into A3,
   VOL into an automation lane.
 - Right-click a track header: copy / cut / paste / clear the track, **copy / paste the track's sound + settings**
-  onto another track, add or remove automation lanes. Right-click a lane name: copy / cut / paste / clear /
-  interpolate that lane, or point an automation lane at another parameter.
+  onto another track, add or remove automation lanes, the note tools. Right-click a lane name: the lane tools (above)
+  and copy / cut / paste / clear / interpolate that lane.
 - **Cmd/Ctrl + I** interpolates the selected lanes from their first value to their last (ramps).
 
 ## FX lanes say what they do

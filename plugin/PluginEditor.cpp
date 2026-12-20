@@ -106,7 +106,7 @@ private:
 };
 
 // ---- the window ------------------------------------------------------------------------------------------------------
-MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEditor(&p), proc_(p), grid_(p), panel_(p), autoBox_(p) {
+MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEditor(&p), proc_(p), grid_(p), panel_(p), autoBox_(p), ctl_(p) {
     // the theme shared by every MAX app and plugin on this computer (themes/MaxThemeJuce.h)
     themeStamp_ = maxthemes::sharedThemeStamp();
     setLookAndFeel(&lnf_);
@@ -119,6 +119,22 @@ MaxTrackerEditor::MaxTrackerEditor(MaxTrackerProcessor& p) : AudioProcessorEdito
     addAndMakeVisible(autoBtn_);
     autoBox_.onStatus = [this](const juce::String& m) { setStatus(m); };
     addChildComponent(autoBox_);
+    ctlBtn_.setTooltip("The CONTROLLER matrix: route the Akai MAX49's faders, knobs, buttons and pads (or any controller) to "
+                       "automation lanes on any of the tracks, so the tracker passes your hands to every plug-in it drives");
+    ctlBtn_.setColour(juce::TextButton::buttonOnColourId, theme::accent.darker(0.5f));
+    ctlBtn_.onClick = [this] { showController(!ctlShown_); };
+    addAndMakeVisible(ctlBtn_);
+    ctl_.onStatus = [this](const juce::String& m) { setStatus(m); };
+    ctl_.onClose = [this] { showController(false); };
+    addChildComponent(ctl_);
+    grid_.onShowCurve = [this](int t, int k) {
+        if (!autoShown_) showAutomation(true);
+        autoTrack_ = t;
+        autoPattern_ = grid_.shownPattern();
+        autoLane_ = k;
+        autoBox_.setTarget(t, autoPattern_, k);
+    };
+    grid_.onShowController = [this] { showController(true); };
 
     logo_.setText("MAX TRACKER", juce::dontSendNotification);
     logo_.setFont(theme::mono(17.f, true));
@@ -354,6 +370,13 @@ void MaxTrackerEditor::timerCallback() {
     order_->refresh();
     int note, vel;
     while (proc_.popRecordedNote(note, vel)) grid_.recordNote(note, vel);
+    proc_.cursorRow.store(grid_.cursorRow());
+    if (grid_.single() != wasSingle_) {  // the 1-track tracker: FX1-FX4 always show
+        wasSingle_ = grid_.single();
+        fx2_.setEnabled(!wasSingle_);
+        fx2_.setButtonText(wasSingle_ ? "FX1-4" : "FX2");
+        resized();
+    }
     if (grid_.cursorTrack() != lastTrack_) {
         lastTrack_ = grid_.cursorTrack();
         proc_.selectedTrack.store(lastTrack_);
@@ -431,6 +454,14 @@ void MaxTrackerEditor::showAutomation(bool on) {
     resized();
 }
 
+void MaxTrackerEditor::showController(bool on) {
+    ctlShown_ = on;
+    ctlBtn_.setToggleState(on, juce::dontSendNotification);
+    ctl_.setVisible(on);
+    if (!on && proc_.learnControl.load() != -1) proc_.learnControl.store(-1);
+    resized();
+}
+
 void MaxTrackerEditor::showNewMenu() {
     juce::PopupMenu m;
     juce::Component::SafePointer<MaxTrackerEditor> sp(this);
@@ -442,6 +473,7 @@ void MaxTrackerEditor::showNewMenu() {
                                                    if (r == 0 || !sp) return;
                                                    auto s = make();
                                                    s.bpm = sp->proc_.currentBpm();
+                                                   sp->proc_.read([&](const mt::Song& old) { s.controller = old.controller; });  // the rig's
                                                    sp->proc_.replaceSong(std::move(s));
                                                    if (mode >= 0) sp->proc_.modeParam()->setValueNotifyingHost(sp->proc_.modeParam()->convertTo0to1(float(mode)));
                                                    sp->setStatus("New: " + what, true);
@@ -450,7 +482,7 @@ void MaxTrackerEditor::showNewMenu() {
     };
     m.addSectionHeader("NEW PROJECT");
     m.addItem("8 tracks of MAX synths", start([] { return mt::Song::blank(8, 16); }, -1, "8 tracks of MAX synths"));
-    m.addItem("1-track tracker: drives the plug-in after it", start([] { return mt::Song::externalLayout(1, 16); }, -1,
+    m.addItem("1-track tracker: drives the plug-in after it", start([] { auto s = mt::Song::externalLayout(1, 16); s.layout = "single"; return s; }, -1,
                                                                     "a 1-track tracker for the plug-in after MAX Tracker (MIDI channel 1)"));
     juce::PopupMenu multi;
     for (int n : {2, 4, 6, 8, 12, 16})
@@ -497,7 +529,9 @@ void MaxTrackerEditor::newProject() {
     juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon, "New project", "Clear the song and start a new one?", "NEW", "CANCEL", this,
                                        juce::ModalCallbackFunction::create([this](int r) {
                                            if (r == 0) return;
-                                           proc_.replaceSong(mt::Song::blank(8, 16));
+                                           auto s = mt::Song::blank(8, 16);
+                                           proc_.read([&](const mt::Song& old) { s.controller = old.controller; });  // the rig's
+                                           proc_.replaceSong(std::move(s));
                                            setStatus("New project", true);
                                        }));
 }
@@ -563,6 +597,8 @@ void MaxTrackerEditor::resized() {
     fx2_.setBounds(bar.removeFromLeft(40));
     bar.removeFromLeft(4);
     autoBtn_.setBounds(bar.removeFromLeft(92));
+    bar.removeFromLeft(4);
+    ctlBtn_.setBounds(bar.removeFromLeft(56));
     bar.removeFromLeft(12);
     orderAdd_.setBounds(bar.removeFromLeft(66));
     orderDel_.setBounds(bar.removeFromLeft(66));
@@ -573,6 +609,7 @@ void MaxTrackerEditor::resized() {
     themeBtn_.setBounds(foot.removeFromRight(64).reduced(0, 2));
     status_.setBounds(foot);
     panel_.setBounds(r.removeFromRight(320));
+    if (ctlShown_) ctl_.setBounds(r.removeFromBottom(juce::jlimit(180, 360, r.getHeight() * 2 / 5)));
     if (autoShown_) autoBox_.setBounds(r.removeFromBottom(juce::jlimit(150, 280, r.getHeight() * 2 / 5)));
     grid_.setBounds(r);
 }

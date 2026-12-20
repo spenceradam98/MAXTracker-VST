@@ -18,9 +18,11 @@ local function check(ok, what)
 end
 
 ---------------------------------------------------------------- the fake REAPER
-local R = { tracks = {}, sel = {}, deferred = {}, clock = 0, menu_pick = 1, inputs = {}, messages = {} }
+local R = { tracks = {}, sel = {}, deferred = {}, clock = 0, menu_pick = 1, inputs = {}, messages = {}, ext = {} }
+local guids = 0
 local function new_fx(name)
-  local fx = { name = name, params = {}, cfg = {}, preset = "" }
+  guids = guids + 1
+  local fx = { name = name, params = {}, cfg = {}, preset = "", guid = string.format("{0000%04d-MOCK}", guids) }
   if name:find("MAX Tracker") then
     for i = 1, 128 do fx.params[#fx.params + 1] = { name = string.format("T%02d A%d", (i - 1) // 8 + 1, (i - 1) % 8 + 1) } end
     fx.params[#fx.params + 1] = { name = "BRIDGE ID", text = string.format("MT-%06d", 100000 + math.random(899999)) }
@@ -62,6 +64,12 @@ reaper = {
   end,
   SetMediaTrackInfo_Value = function(tr, k, v) tr.info[k] = v return true end,
   TrackFX_GetCount = function(tr) return #tr.fx end,
+  TrackFX_GetFXGUID = function(tr, fx) local f = fx_of(tr, fx) return f and f.guid or "" end,
+  get_action_context = function() return true, "", 0, 0 end,
+  GetExtState = function(sec, k) return (R.ext[sec .. "/" .. k]) or "" end,
+  SetExtState = function(sec, k, v) R.ext[sec .. "/" .. k] = v end,
+  SetToggleCommandState = function() end, RefreshToolbar2 = function() end,
+  atexit = function(f) R.atexit = f end,
   TrackFX_GetRecCount = function(tr) return #tr.rec end,
   TrackFX_GetFXName = function(tr, fx) local f = fx_of(tr, fx) return f ~= nil, f and f.name or "" end,
   TrackFX_GetNamedConfigParm = function(tr, fx, k)
@@ -135,6 +143,10 @@ local function fake_plugins(label)
             if cmd.layout == "single" then st.tracks[1] = { track = 1, name = "MIDI", midiChannel = 1, engine = "external" } end
           elseif cmd.cmd == "track" and st.tracks[cmd.track] then
             st.tracks[cmd.track].external = cmd.external
+          elseif cmd.cmd == "fxCatalog" then
+            st.wantCatalog = false
+            R.catalogs = (R.catalogs or 0) + 1
+            R.last_catalog = cmd
           end
         end
         MT.write_file(MT.bridge_folder() .. "/" .. id .. ".json", json.encode(st))
@@ -191,6 +203,57 @@ do
   check(c.commands[2].external.fxName == "ReaSynth" and #c.commands[2].external.params == 12, "12 params sent")
   check(c.commands[2].external.params[1].number == 3 and c.commands[2].external.params[1].fxParam == 0, "first param CC3 / fx param 0")
   check(tonumber(synth.cfg["param.0.plink.midi_msg2"]) == 3, "link CC matches the command")
+  -- 1.3: the plug-in's real parameter list goes along, for the lane menus
+  local cat = c.commands[3]
+  check(cat and cat.cmd == "fxCatalog" and #cat.tracks == 1 and #cat.tracks[1].fx == 1, "fxCatalog sent with the setup")
+  local f1 = cat and cat.tracks[1].fx[1]
+  check(f1 and f1.guid == synth.guid and f1.name:find("ReaSynth") ~= nil and #f1.params == 12, "ReaSynth: 12 real parameters, GUID")
+  check(f1 and f1.params[10][1] == 9 and f1.params[10][2] == "Cutoff", "param list is [index, name]")
+
+  -- the bridge service: a parameter picked in the tracker's lane menu gets linked to its CC
+  local id = MT.bridge_id(tr, 0)
+  local st = MT.read_state(id)
+  st.tracks[1].external = { enabled = true, fxName = "ReaSynth", params = json.array({
+    { name = "Resonance", kind = "CC", number = 70, fxParam = 10, fxGuid = synth.guid } }) }
+  st.wantCatalog = true
+  MT.write_file(MT.bridge_folder() .. "/" .. id .. ".json", json.encode(st))
+  R.catalogs = 0
+  local did = MT.service_tick(true)
+  fake_plugins("service")
+  check(did.links == 1 and tonumber(synth.cfg["param.10.plink.midi_msg2"]) == 70 and synth.cfg["param.10.plink.midi_chan"] == "0", "service linked Resonance to CC 70")
+  check(did.catalogs == 1 and R.catalogs == 1, "service sent the catalogue when asked")
+  did = MT.service_tick(true)
+  fake_plugins("service2")
+  check(did.links == 0 and did.catalogs == 0, "nothing again when nothing changed")
+  reaper.TrackFX_AddByName(tr, "ReaSynth", false, -1)   -- a second synth after the tracker
+  did = MT.service_tick(true)
+  fake_plugins("service3")
+  check(did.catalogs == 1 and R.last_catalog and #R.last_catalog.tracks[1].fx == 2, "a new plug-in sends the catalogue again")
+  -- the service action runs and stops on a second run
+  R.ext = {}
+  dofile(PACK .. "MAX Tracker - Bridge service.lua")
+  check(R.ext["MAXTracker/service_running"] == "1" and #R.deferred == 1, "service running")
+  dofile(PACK .. "MAX Tracker - Bridge service.lua")
+  check(R.ext["MAXTracker/service_running"] == "stop", "second run asks it to stop")
+  local f = table.remove(R.deferred)
+  f()
+  check(R.ext["MAXTracker/service_running"] == "0" and #R.deferred == 0, "service stopped")
+end
+
+---------------------------------------------------------------- the bridge service with routed tracks: each channel's plug-ins
+do
+  local hub, a, b = new_track("HUB"), new_track("BASS"), new_track("PAD")
+  R.tracks = { hub, a, b }
+  reaper.TrackFX_AddByName(hub, "MAX Tracker", false, -1000)
+  reaper.TrackFX_AddByName(a, "ReaSynth", false, -1)
+  reaper.TrackFX_AddByName(b, "ReaSynth", false, -1)
+  MT.midi_send(hub, a, 1)
+  MT.midi_send(hub, b, 2)
+  local cmd = MT.catalog_command(hub, 0, { tracks = { { track = 1, midiChannel = 1 }, { track = 2, midiChannel = 2 } } })
+  check(#cmd.tracks == 2 and #cmd.tracks[1].fx == 1 and cmd.tracks[1].fx[1].guid == a.fx[1].guid and cmd.tracks[1].fx[1].where == "BASS",
+    "channel 1 reaches BASS's synth only")
+  check(cmd.tracks[2].fx[1].guid == b.fx[1].guid, "channel 2 reaches PAD's synth")
+  MT.write_file(OUT .. "/95-catalog.cmd.json", json.encode({ seq = 1, commands = json.array({ cmd }) }))
 end
 
 ---------------------------------------------------------------- multi-track to new tracks

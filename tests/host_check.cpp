@@ -296,7 +296,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 5; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
         juce::AudioProcessorParameter* a1 = nullptr;
         for (auto* x : plug->getParameters())
-            if (x->getName(64).startsWithIgnoreCase("T01 A1")) { a1 = x; break; }
+            if (x->getName(64).startsWithIgnoreCase("T01 A1 ")) { a1 = x; break; }
         CHECK(a1 != nullptr, "no T01 A1 parameter");
         if (a1) {
             std::printf("lane parameter name: \"%s\"\n", a1->getName(64).toRawUTF8());
@@ -379,7 +379,7 @@ int main(int argc, char** argv) {
         CHECK(liveCh3 == 2, "live notes forwarded to channel 3: %d of 2", liveCh3);
         juce::AudioProcessorParameter* a1 = nullptr;
         for (auto* x : plug->getParameters())
-            if (x->getName(64).startsWithIgnoreCase("T01 A1")) a1 = x;
+            if (x->getName(64).startsWithIgnoreCase("T01 A1 ")) a1 = x;
         CHECK(a1 && a1->getName(64) == "T01 A1 CUT", "lane name: %s", a1 ? a1->getName(64).toRawUTF8() : "-");
         // the lane's host parameter drives the external parameter too
         if (a1) {
@@ -390,6 +390,68 @@ int main(int argc, char** argv) {
                 if (e.m.isController() && e.m.getControllerNumber() == 20) v = e.m.getControllerValue();
             CHECK(v == 64, "T01 A1 at 0.5 sent CC20 = %d", v);
         }
+    }
+
+    // ---- 1.3: the CONTROLLER matrix (MAX49 → lanes on several tracks) and track 1's lanes 9-32 ----
+    {
+        // two external tracks (channels 3 and 4); FADER 1 = CC 7 moves A1 on both (the second at half range);
+        // PAD 1 = note 36 moves track 2's A1 by velocity; track 1 has 10 lanes, A10 = CC 22
+        const juce::String ctl = R"({"format":"maxtracker-project","version":2,"bpm":120,"playMode":"pattern",)"
+            R"("patterns":[{"tracks":[[{},{},{},{}],[{},{},{},{}]]}],"song":[0],)"
+            R"("tracks":[{"name":"A","engine":"maxsynth","plugin":{"midiChannel":3,"autoLanes":["ext:0","","","","","","","","","ext:1"],)"
+            R"("external":{"enabled":true,"fxName":"Synth A","params":[{"name":"Cut","kind":"CC","number":20},{"name":"Res","kind":"CC","number":22}]}}},)"
+            R"({"name":"B","engine":"maxsynth","plugin":{"midiChannel":4,"autoLanes":["ext:0"],)"
+            R"("external":{"enabled":true,"fxName":"Synth B","params":[{"name":"Drive","kind":"CC","number":21}]}}}],)"
+            R"("plugin":{"layout":"multi","controller":{"device":"Akai MAX49","absorb":true,"controls":[)"
+            R"({"name":"FADER 1","kind":"FADER","msg":"CC","channel":1,"number":7,"mode":"ABSOLUTE","targets":[{"track":1,"param":"ext:0"},{"track":2,"param":"ext:0","lo":0,"hi":0.5}]},)"
+            R"({"name":"PAD 1","kind":"PAD","msg":"NOTE","channel":0,"number":36,"mode":"VELOCITY","targets":[{"track":2,"param":"ext:0"}]}]}}})";
+        auto st = stateFor(ctl, 1);
+        plug->setStateInformation(st.getData(), int(st.getSize()));
+        for (int i = 0; i < 5; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        if (auto* th = param(*plug, "MIDI THRU")) th->setValueNotifyingHost(1.f);
+        head.playing = false;
+        auto o = run(*plug, head, 0.05, sr, block, 0,
+                     {{0, juce::MidiMessage::controllerEvent(1, 7, 100)}, {600, juce::MidiMessage::noteOn(10, 36, (juce::uint8)64)},
+                      {900, juce::MidiMessage::noteOff(10, 36)}, {1200, juce::MidiMessage::controllerEvent(1, 8, 55)}});
+        int cc20 = -1, cc21 = -1, cc21pad = -1, cc7 = 0, cc8 = 0, note36 = 0;
+        for (auto& e : o.midi) {
+            if (e.m.isController() && e.m.getControllerNumber() == 20 && e.m.getChannel() == 3) cc20 = e.m.getControllerValue();
+            if (e.m.isController() && e.m.getControllerNumber() == 21 && e.m.getChannel() == 4) { if (e.t < 600) cc21 = e.m.getControllerValue(); else cc21pad = e.m.getControllerValue(); }
+            if (e.m.isController() && e.m.getControllerNumber() == 7) ++cc7;
+            if (e.m.isController() && e.m.getControllerNumber() == 8) ++cc8;
+            if (e.m.isNoteOnOrOff() && e.m.getNoteNumber() == 36) ++note36;
+        }
+        std::printf("controller matrix: fader 100 → CC20 %d (ch 3), CC21 %d (ch 4, half range); pad 64 → CC21 %d; CC7 passed %d, pad notes passed %d, CC8 (unmapped) passed %d\n",
+                    cc20, cc21, cc21pad, cc7, note36, cc8);
+        CHECK(cc20 == 100, "fader 1 → track 1 A1: CC20 = %d", cc20);
+        CHECK(cc21 == 50, "fader 1 → track 2 A1 at half range: CC21 = %d", cc21);
+        CHECK(cc21pad == 64, "pad 1 velocity → track 2 A1: CC21 = %d", cc21pad);
+        CHECK(cc7 == 0 && note36 == 0, "mapped messages were absorbed (CC7 %d, note 36 %d)", cc7, note36);
+        CHECK(cc8 >= 1, "an unmapped CC still passes through (%d)", cc8);
+        // the lanes' host parameters follow the controller (Reaper can record them)
+        for (int i = 0; i < 10; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        if (auto* a1 = param(*plug, "T01 A1 CUT")) CHECK(std::abs(a1->getValue() - 100.f / 127.f) < 0.01f, "T01 A1 followed the fader: %f", a1->getValue());
+        else CHECK(false, "no T01 A1 CUT");
+        // lane 10 of track 1 has its own host parameter, which drives its CC
+        auto* a10 = param(*plug, "T01 A10 RES");
+        CHECK(a10 != nullptr, "no T01 A10 RES parameter");
+        if (a10) {
+            a10->setValueNotifyingHost(1.f);
+            auto h = run(*plug, head, 0.02, sr, block);
+            int v = -1;
+            for (auto& e : h.midi)
+                if (e.m.isController() && e.m.getControllerNumber() == 22) v = e.m.getControllerValue();
+            CHECK(v == 127, "T01 A10 at 1.0 sent CC22 = %d", v);
+        }
+        // the matrix is saved with the song
+        juce::MemoryBlock saved;
+        plug->getStateInformation(saved);
+        plug->setStateInformation(saved.getData(), int(saved.getSize()));
+        auto o2 = run(*plug, head, 0.02, sr, block, 0, {{0, juce::MidiMessage::controllerEvent(1, 7, 127)}});
+        int again = -1;
+        for (auto& e : o2.midi)
+            if (e.m.isController() && e.m.getControllerNumber() == 20) again = e.m.getControllerValue();
+        CHECK(again == 127, "after save / restore the fader still drives CC20 (%d)", again);
     }
 
     // ---- 1.2: the bridge (Control Hub scripts) ----

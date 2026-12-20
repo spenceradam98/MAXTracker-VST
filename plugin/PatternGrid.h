@@ -36,12 +36,19 @@ public:
     bool followPlay = true, showFx2 = true;
     std::function<void(const juce::String&)> onStatus;
     std::function<void()> onTrackChanged;  // the cursor moved to another track
+    std::function<void(int track, int lane)> onShowCurve;  // "Draw a curve": open the AUTOMATION box on this lane
+    std::function<void()> onShowController;                // open the CONTROLLER matrix
     int cursorTrack() const { return cur_.track; }
     int cursorRow() const { return cur_.row; }
-    /// The automation lane the cursor is in (0..7), or -1.
+    /// The automation lane the cursor is in (0..31), or -1.
     int cursorLane() const { return cur_.field >= Au0 ? cur_.field - Au0 : -1; }
 
-    enum Field { Note = 0, Ins, Vol, Fx1, Fv1, Fx2, Fv2, Au0, NumFields = Au0 + mt::kAutoLanes };
+    enum Field { Note = 0, Ins, Vol, Fx1, Fv1, Fx2, Fv2, Fx3, Fv3, Fx4, Fv4, Au0, NumFields = Au0 + mt::kAutoLanes };
+    /// The 1-track tracker (opened from the Control Hub): FX1-FX4 shown, up to 32 lanes, a taller header with the
+    /// lanes' full names, and the lanes scroll sideways when they don't fit.
+    bool single() const { return single_; }
+    /// How many FX command lanes show (1-4).
+    int fxShown() const { return single_ ? mt::kFxLanes : showFx2 ? 2 : 1; }
 
 private:
     struct Cursor { int track = 0, field = 0, row = 0; };
@@ -54,24 +61,29 @@ private:
         std::string engine;          // the engine the track's lanes address ("" = not an engine)
         bool ext = false;            // plays an external instrument
         std::vector<std::string> extNames;  // its parameters
+        std::vector<mt::FxPlugin> reach;    // the plug-ins its MIDI reaches, with their real parameters (Reaper)
+        int midiChannel = 1;
         std::vector<Lane> lanes;
     };
     struct ClipTrack { std::vector<int> fields; std::vector<mt::Step> steps; };
 
     // layout (in characters of the mono font)
-    int baseEnd() const { return showFx2 ? 22 : 16; }
+    int baseEnd() const { return 10 + 6 * fxShown(); }
+    int laneStride() const { return single_ ? 7 : 4; }  // characters per automation lane (wider in the 1-track view)
     int laneCount(int t) const { return t >= 0 && t < int(tracks_.size()) ? int(tracks_[size_t(t)].lanes.size()) : 0; }
     std::vector<int> fieldsOf(int t) const;
     bool hasField(int t, int f) const;
     int fieldIndex(int t, int f) const;
     int fieldChar(int f) const;
     static int fieldLen(int f);
-    int trackChars(int t) const { return baseEnd() + 2 + 4 * laneCount(t); }
+    int trackChars(int t) const;
+    int lanesFit(int t) const;   // how many automation lanes fit across (the 1-track view scrolls them)
+    bool laneShown(int t, int f) const { return f < Au0 || t != 0 || !single_ || (f - Au0 >= firstLane_ && f - Au0 < firstLane_ + lanesFit(t)); }
     float trackX(int t) const;  // x of track t's column (t >= firstTrack_)
     float charW() const { return charW_; }
     int rowH() const { return 16; }
-    int headerH() const { return 60; }
-    int laneRowY() const { return 42; }  // the lane-name row of the header
+    int headerH() const { return single_ ? 92 : 60; }
+    int laneRowY() const { return 42; }  // the lane-name row of the header (taller in the 1-track view: 3 lines per name)
     int rowNumW() const { return int(charW_ * 4); }
     int visibleRows() const { return juce::jmax(1, (getHeight() - headerH()) / rowH()); }
     int visibleTracks() const;
@@ -109,6 +121,15 @@ private:
     // menus
     void showHeaderMenu(int t, int f);  // f < 0: the track's menu
     void showCellMenu(int t, int f, int row);
+    // the lane tools (the web app's lane-header menus)
+    void addLaneTools(juce::PopupMenu& m, int t, int f);
+    void addNoteTools(juce::PopupMenu& m, int t);
+    void addCurveTools(juce::PopupMenu& m, int t, int k);
+    void addControllerItems(juce::PopupMenu& m, int t, const std::string& paramId, const juce::String& label);
+    /// The plug-ins this track's MIDI reaches, each with its real parameters (from Reaper). pick(plugin, param index, name).
+    bool addPluginParamItems(juce::PopupMenu& m, int t, const std::function<void(int, int, const std::string&)>& pick);
+    void pickPluginParam(int t, int plugin, int fxParam, const std::string& name, int lane);  // lane -1 = a new lane
+    void laneTool(int t, const juce::String& what, const std::function<void(mt::Pattern&)>& fn);
     void addParamItems(juce::PopupMenu& m, int t, const std::function<void(const std::string&)>& pick, const std::string& current = {});
     void addLane(int t, const std::string& paramId);
     void setLaneParam(int t, int lane, const std::string& paramId);
@@ -122,7 +143,8 @@ private:
     int patIndex_ = -1, version_ = -1, patCount_ = 1, playRow_ = -1;
     Cursor cur_, anchor_;
     bool hasSel_ = false;
-    int firstTrack_ = 0, firstRow_ = 0;
+    int firstTrack_ = 0, firstRow_ = 0, firstLane_ = 0;
+    bool single_ = false;
     std::string typed_;
     float charW_ = 8.f;
     juce::uint32 lastRecUndo_ = 0;

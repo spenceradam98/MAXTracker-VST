@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 
 #include <cmath>
+#include <map>
 #include <set>
 
 #include "PluginEditor.h"
@@ -37,10 +38,10 @@ inline void panGains(float pan, float& ll, float& rl, float& lr, float& rr) {
 // A host parameter for one automation lane; its name follows the parameter the lane drives.
 class MaxTrackerProcessor::AutoParam : public juce::AudioParameterFloat {
 public:
-    AutoParam(MaxTrackerProcessor& p, int index)
-        : juce::AudioParameterFloat(juce::ParameterID{"auto_t" + juce::String(index / mt::kAutoLanes + 1).paddedLeft('0', 2) + "_a" +
-                                                          juce::String(index % mt::kAutoLanes + 1), 2},
-                                    "T" + juce::String(index / mt::kAutoLanes + 1).paddedLeft('0', 2) + " A" + juce::String(index % mt::kAutoLanes + 1),
+    AutoParam(MaxTrackerProcessor& p, int index, int t, int k)
+        : juce::AudioParameterFloat(juce::ParameterID{"auto_t" + juce::String(t + 1).paddedLeft('0', 2) + "_a" + juce::String(k + 1),
+                                                      k < kHostLanes ? 2 : 3},
+                                    "T" + juce::String(t + 1).paddedLeft('0', 2) + " A" + juce::String(k + 1),
                                     juce::NormalisableRange<float>(0.f, 1.f), 0.5f),
           proc_(p), index_(index) {}
     juce::String getName(int maxLen) const override { return proc_.autoParamName(index_).substring(0, maxLen); }
@@ -63,10 +64,14 @@ public:
 
 class MaxTrackerProcessor::BridgeTimer : public juce::Timer {
 public:
-    explicit BridgeTimer(MaxTrackerProcessor& p) : p_(p) { startTimer(200); }
-    void timerCallback() override { p_.pollBridge(); }
+    explicit BridgeTimer(MaxTrackerProcessor& p) : p_(p) { startTimer(33); }
+    void timerCallback() override {
+        p_.drainController();  // 30 times a second: controller moves reach the host's automation and the lanes
+        if (++ticks_ % 6 == 0) p_.pollBridge();
+    }
 private:
     MaxTrackerProcessor& p_;
+    int ticks_ = 0;
 };
 
 namespace {
@@ -94,15 +99,20 @@ MaxTrackerProcessor::MaxTrackerProcessor() : AudioProcessor(makeBuses()) {
                                                               juce::NormalisableRange<float>(-48.f, 12.f, 0.1f), 0.f,
                                                               juce::AudioParameterFloatAttributes().withLabel("dB")));
     addParameter(thruParam_ = new juce::AudioParameterBool(juce::ParameterID{"midiThru", 1}, "MIDI THRU", true));
-    for (int i = 0; i < kHostAutoParams; ++i) {
-        autoNames_.add("T" + juce::String(i / mt::kAutoLanes + 1).paddedLeft('0', 2) + " A" + juce::String(i % mt::kAutoLanes + 1) + " -");
-        addParameter(autoParams_[size_t(i)] = new AutoParam(*this, i));
+    auto addLaneParam = [this](int i) {
+        int t, k;
+        hostLaneOf(i, t, k);
+        autoNames_.add("T" + juce::String(t + 1).paddedLeft('0', 2) + " A" + juce::String(k + 1) + " -");
+        addParameter(autoParams_[size_t(i)] = new AutoParam(*this, i, t, k));
         autoLast_[size_t(i)] = autoParams_[size_t(i)]->get();
-    }
+    };
+    for (int i = 0; i < mt::kMaxTracks * kHostLanes; ++i) addLaneParam(i);
 
     // after the lanes, so the lanes keep their parameter indices from 1.1
     addParameter(bridgeParam_ = new BridgeParam(freshBridgeId()));
     claimBridgeId(bridgeParam_->get());
+    // 1.3: track 1's lanes 9-32 (the 1-track tracker), after everything 1.2 had
+    for (int i = mt::kMaxTracks * kHostLanes; i < kHostAutoParams; ++i) addLaneParam(i);
 
     song_ = std::make_unique<mt::Song>(mt::Song::blank(8, 16));
     rack_ = mt::Rack::build(*song_, sr_, block_, nullptr);
@@ -172,6 +182,7 @@ mt::BridgeResult MaxTrackerProcessor::runBridgeCommand(const nlohmann::ordered_j
         if (r.soundsChanged) panic();
     }
     if (r.mode >= 0) modeParam_->setValueNotifyingHost(modeParam_->convertTo0to1(float(r.mode)));
+    if (r.catalog) bridgeInfo_.wantCatalog = false;
     bridgeInfo_.lastSeq = r.seq;
     bridgeInfo_.lastOk = r.ok;
     bridgeInfo_.lastMessage = r.message;
@@ -285,7 +296,8 @@ void MaxTrackerProcessor::updateAutoNames() {
     juce::StringArray names;
     read([&](const mt::Song& s) {
         for (int i = 0; i < kHostAutoParams; ++i) {
-            const int t = i / mt::kAutoLanes, k = i % mt::kAutoLanes;
+            int t, k;
+            hostLaneOf(i, t, k);
             juce::String n = "T" + juce::String(t + 1).paddedLeft('0', 2) + " A" + juce::String(k + 1) + " ";
             juce::String what = "-";
             if (t < s.trackCount() && k < int(s.tracks[size_t(t)].autoParams.size())) {
@@ -312,8 +324,9 @@ void MaxTrackerProcessor::touchAutoParam(int track, const std::string& paramId, 
         for (size_t k = 0; k < ap.size(); ++k)
             if (ap[k] == paramId) { lane = int(k); break; }
     });
-    if (lane < 0) return;
-    auto* p = autoParams_[size_t(track * mt::kAutoLanes + lane)];
+    const int hi = hostLaneIndex(track, lane);
+    if (lane < 0 || hi < 0) return;
+    auto* p = autoParams_[size_t(hi)];
     if (phase == 0) p->beginChangeGesture();
     p->setValueNotifyingHost(float(juce::jlimit(0.0, 1.0, norm)));
     if (phase == 2) p->endChangeGesture();
@@ -334,8 +347,9 @@ int MaxTrackerProcessor::addAutoLane(int track, const std::string& paramId) {
 }
 
 void MaxTrackerProcessor::syncAutoParam(int track, int lane, double norm) {
-    if (track < 0 || track >= mt::kMaxTracks || lane < 0 || lane >= mt::kAutoLanes) return;
-    autoParams_[size_t(track * mt::kAutoLanes + lane)]->setValueNotifyingHost(float(juce::jlimit(0.0, 1.0, norm)));
+    const int hi = hostLaneIndex(track, lane);
+    if (hi < 0) return;
+    autoParams_[size_t(hi)]->setValueNotifyingHost(float(juce::jlimit(0.0, 1.0, norm)));
 }
 
 void MaxTrackerProcessor::rebuildRack() {
@@ -696,7 +710,8 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         const float v = autoParams_[size_t(i)]->get();
         if (v == autoLast_[size_t(i)]) continue;
         autoLast_[size_t(i)] = v;
-        const int t = i / mt::kAutoLanes, k = i % mt::kAutoLanes;
+        int t, k;
+        hostLaneOf(i, t, k);
         if (t >= s.trackCount() || k >= int(s.tracks[size_t(t)].autoParams.size())) continue;
         applyParam(t, s.trackSlot(t), s.tracks[size_t(t)].autoParams[size_t(k)], double(v), sound, sendMidi, 0, midi);
     }
@@ -764,8 +779,10 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             const int at = juce::jlimit(0, n - 1, (*mi).samplePosition);
             const int selT = juce::jlimit(0, juce::jmax(0, s.trackCount() - 1), selectedTrack.load());
             const bool toExt = s.trackCount() > 0 && s.tracks[size_t(selT)].ext.enabled && msg.getChannel() > 0;
-            liveMidi(msg, sound, midi, at);
-            if (thru && !toExt) midi.addEvent(msg, at);
+            if (!controllerMidi(msg, sound, sendMidi, midi, at)) {
+                liveMidi(msg, sound, midi, at);
+                if (thru && !toExt) midi.addEvent(msg, at);
+            }
             ++mi;
         }
     }
@@ -779,6 +796,176 @@ void MaxTrackerProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         float* d = buffer.getWritePointer(c);
         for (int k = 0; k < n; ++k)
             if (!std::isfinite(d[k])) d[k] = 0.f;
+    }
+}
+
+// ---- the CONTROLLER matrix -------------------------------------------------------------------------------------------
+bool MaxTrackerProcessor::controllerMidi(const juce::MidiMessage& m, bool sound, bool midiOut, juce::MidiBuffer& out, int offset) {
+    if (!m.isController() && !m.isNoteOnOrOff()) return false;
+    auto& s = *song_;
+    const uint8_t status = m.getRawData()[0];
+    const int number = m.isController() ? m.getControllerNumber() : m.getNoteNumber();
+    auto push = [this](const CtlMove& mv) {
+        int s1, n1, s2, n2;
+        ctlFifo_.prepareToWrite(1, s1, n1, s2, n2);
+        if (n1 > 0) { ctlMoves_[size_t(s1)] = mv; ctlFifo_.finishedWrite(1); }
+    };
+    // MIDI learn: the next CC or note-on is the control's
+    if (const int learn = learnControl.load(); learn >= 0 || learn == kLearnForLane) {
+        if (m.isNoteOff()) return true;
+        CtlMove mv;
+        mv.control = learn;
+        mv.status = status;
+        mv.number = number;
+        mv.learned = true;
+        int expected = learn;
+        if (learnControl.compare_exchange_strong(expected, -1)) push(mv);
+        return true;
+    }
+    auto& map = s.controller;
+    const int ci = map.find(status, number);
+    if (ci < 0) return false;
+    auto& c = map.controls[size_t(ci)];
+    // the control's value, 0..127
+    int v = 0;
+    bool send = true;
+    if (m.isController()) {
+        const int raw = m.getControllerValue();
+        if (c.mode == mt::CtlControl::Toggle) {
+            if (raw == 0) send = false;          // a button's release
+            else { c.on = !c.on; v = c.on ? 127 : 0; }
+        } else {
+            v = raw;
+        }
+    } else {  // a note: a pad, or a button that sends notes
+        const bool on = m.isNoteOn() && m.getVelocity() > 0;
+        switch (c.mode) {
+            case mt::CtlControl::Toggle: if (!on) send = false; else { c.on = !c.on; v = c.on ? 127 : 0; } break;
+            case mt::CtlControl::Momentary: v = on ? 127 : 0; break;
+            case mt::CtlControl::Velocity: if (!on) send = false; else v = m.getVelocity(); break;
+            default: v = on ? m.getVelocity() : 0; break;
+        }
+    }
+    if (send) {
+        for (const auto& tg : c.targets) {
+            if (tg.track < 0 || tg.track >= s.trackCount()) continue;
+            const double norm = double(tg.lo) + double(tg.hi - tg.lo) * double(v) / 127.0;
+            applyParam(tg.track, s.trackSlot(tg.track), tg.param, juce::jlimit(0.0, 1.0, norm), sound, midiOut, offset, out);
+        }
+        CtlMove mv;
+        mv.control = ci;
+        mv.value = v;
+        mv.status = status;
+        mv.number = number;
+        push(mv);
+    }
+    return map.absorb;
+}
+
+void MaxTrackerProcessor::drainController() {
+    int s1, n1, s2, n2;
+    ctlFifo_.prepareToRead(ctlFifo_.getNumReady(), s1, n1, s2, n2);
+    if (n1 + n2 == 0) return;
+    std::vector<CtlMove> moves;
+    for (int i = 0; i < n1; ++i) moves.push_back(ctlMoves_[size_t(s1 + i)]);
+    for (int i = 0; i < n2; ++i) moves.push_back(ctlMoves_[size_t(s2 + i)]);
+    ctlFifo_.finishedRead(n1 + n2);
+
+    // the last value of each control this round (a fader sweep sends dozens)
+    std::map<int, CtlMove> last;
+    for (const auto& mv : moves) {
+        if (mv.learned && mv.control == kLearnForLane) {
+            // learn for a lane: the control that sends this message (or a free slot of its kind) gets the lane
+            juce::String said;
+            edit([&](mt::Song& s) {
+                auto& cs = s.controller.controls;
+                const auto msg = (mv.status & 0xF0) == 0xB0 ? mt::CtlControl::CC : mt::CtlControl::Note;
+                int ci = s.controller.find(mv.status, mv.number);
+                if (ci < 0) {
+                    const std::vector<mt::CtlControl::Kind> order = msg == mt::CtlControl::CC
+                        ? std::vector<mt::CtlControl::Kind>{mt::CtlControl::Fader, mt::CtlControl::Knob, mt::CtlControl::Button}
+                        : std::vector<mt::CtlControl::Kind>{mt::CtlControl::Pad, mt::CtlControl::Button};
+                    for (auto k : order) {
+                        for (int i = 0; i < int(cs.size()) && ci < 0; ++i)
+                            if (cs[size_t(i)].kind == k && cs[size_t(i)].msg == mt::CtlControl::None) ci = i;
+                        if (ci >= 0) break;
+                    }
+                    if (ci < 0 && cs.size() < 256) {  // every slot is learned: a new one
+                        mt::CtlControl c;
+                        c.kind = msg == mt::CtlControl::CC ? mt::CtlControl::Knob : mt::CtlControl::Pad;
+                        c.name = (msg == mt::CtlControl::CC ? "CC " : "NOTE ") + std::to_string(mv.number);
+                        c.mode = msg == mt::CtlControl::CC ? mt::CtlControl::Absolute : mt::CtlControl::Velocity;
+                        cs.push_back(c);
+                        ci = int(cs.size()) - 1;
+                    }
+                    if (ci < 0) return;
+                    auto& c = cs[size_t(ci)];
+                    c.msg = msg;
+                    c.number = mv.number;
+                    c.channel = (mv.status & 0x0F) + 1;
+                    if (msg == mt::CtlControl::Note && c.mode == mt::CtlControl::Absolute) c.mode = mt::CtlControl::Velocity;
+                }
+                auto& c = cs[size_t(ci)];
+                bool have = false;
+                for (const auto& tg : c.targets) have = have || (tg.track == learnFor_.first && tg.param == learnFor_.second);
+                if (!have && learnFor_.first >= 0 && !learnFor_.second.empty()) c.targets.push_back({learnFor_.first, learnFor_.second, 0.f, 1.f});
+                said = juce::String(juce::CharPointer_UTF8(c.name.c_str()));
+            });
+            lastLearned = said;
+        } else if (mv.learned) {
+            edit([&](mt::Song& s) {
+                auto& cs = s.controller.controls;
+                if (mv.control < 0 || mv.control >= int(cs.size())) return;
+                // one control per message: whoever had it gives it up
+                const auto msg = (mv.status & 0xF0) == 0xB0 ? mt::CtlControl::CC : mt::CtlControl::Note;
+                for (auto& o : cs)
+                    if (o.msg == msg && o.number == mv.number) o.msg = mt::CtlControl::None;
+                auto& c = cs[size_t(mv.control)];
+                c.msg = msg;
+                c.number = mv.number;
+                c.channel = (mv.status & 0x0F) + 1;
+                if (msg == mt::CtlControl::Note && c.mode == mt::CtlControl::Absolute) c.mode = mt::CtlControl::Velocity;
+            });
+        } else {
+            last[mv.control] = mv;
+        }
+        recentCtl.push_back(mv);
+    }
+    if (recentCtl.size() > 64) recentCtl.erase(recentCtl.begin(), recentCtl.end() - 64);
+    ++ctlVersion;
+
+    // the lanes' host parameters follow (the host records them in Write / Touch / Latch), and REC writes the lanes
+    struct Hit { int track, lane, value; double norm; };
+    std::vector<Hit> hits;
+    read([&](const mt::Song& s) {
+        for (const auto& [ci, mv] : last) {
+            if (ci < 0 || ci >= int(s.controller.controls.size())) continue;
+            for (const auto& tg : s.controller.controls[size_t(ci)].targets) {
+                if (tg.track < 0 || tg.track >= s.trackCount()) continue;
+                const auto& ap = s.tracks[size_t(tg.track)].autoParams;
+                for (size_t k = 0; k < ap.size(); ++k)
+                    if (ap[k] == tg.param) {
+                        const double norm = juce::jlimit(0.0, 1.0, double(tg.lo) + double(tg.hi - tg.lo) * double(mv.value) / 127.0);
+                        hits.push_back({tg.track, int(k), juce::roundToInt(norm * 127.0), norm});
+                    }
+            }
+        }
+    });
+    for (const auto& h : hits)
+        if (const int hi = hostLaneIndex(h.track, h.lane); hi >= 0) {
+            autoParams_[size_t(hi)]->setValueNotifyingHost(float(h.norm));  // the audio thread re-applies the same value
+        }
+    if (recordArmed.load() && !hits.empty()) {
+        const int playPat = seq_.playPattern.load(), playStep = seq_.playStep.load();
+        edit([&](mt::Song& s) {
+            const int pi = playPat >= 0 ? playPat : s.currentPattern;
+            if (pi < 0 || pi >= int(s.patterns.size())) return;
+            auto& p = s.patterns[size_t(pi)];
+            const int row = playStep >= 0 ? playStep : cursorRow.load();
+            if (row < 0 || row >= p.length) return;
+            for (const auto& h : hits)
+                if (h.track < int(p.tracks.size()) && !p.curve(h.track, h.lane)) p.at(h.track, row).au[size_t(h.lane)] = int16_t(h.value);
+        });
     }
 }
 

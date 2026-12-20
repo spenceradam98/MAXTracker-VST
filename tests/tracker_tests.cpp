@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "bridge.hpp"
 #include "instruments.hpp"
+#include "lanetools.hpp"
 #include "presets.hpp"
 #include "rack.hpp"
 #include "sequencer.hpp"
@@ -357,12 +359,15 @@ int main(int argc, char** argv) {
         s.removeAutoLane(0, 0);
         CHECK(s.tracks[0].autoParams.size() == 1 && s.tracks[0].autoParams[0] == "reso");
         CHECK(s.patterns[0].at(0, 4).au[0] == 127 && s.patterns[0].at(0, 0).au[0] == -1);
-        // at most 8
+        // at most 32
         Song c = Song::blank(1, 16);
-        const char* ids[] = {"cutoff", "reso", "filtDrive", "fEnvAmt", "hp1", "glideTime", "osc1PW", "osc2FM", "ampA"};
         int last = 0;
-        for (auto* id : ids) last = c.addAutoLane(0, id);
-        CHECK(last == -1 && c.tracks[0].autoParams.size() == 8);
+        for (int i = 0; i < 33; ++i) last = c.addAutoLane(0, "p" + std::to_string(i));
+        CHECK(last == -1 && c.tracks[0].autoParams.size() == 32);
+        // lane 32 holds and round-trips its values
+        c.patterns[0].at(0, 3).au[31] = 77;
+        Song cr = songFromJson(songToJson(c));
+        CHECK(cr.tracks[0].autoParams.size() == 32 && cr.patterns[0].at(0, 3).au[31] == 77 && cr.patterns[0].at(0, 3).au[30] == -1);
     }
     {
         // a project from the web app: macro lanes land on the parameters they drive there
@@ -400,6 +405,110 @@ int main(int argc, char** argv) {
             const int i = sp.index("cutoff");
             CHECK(i >= 0 && std::abs(maxdesk::synth::toNorm(sp.params[size_t(i)], e->engine().param(i)) - 0.25) < 1e-6);
         }
+    }
+
+    {
+        // 1.3: the lane tools from the web app's lane headers
+        namespace L = mt::lanes;
+        Song s = Song::blank(1, 16);
+        auto& p = s.patterns[0];
+        L::ramp(p, 0, L::Vol, 0, 127, L::Curve::Linear);
+        CHECK(p.at(0, 0).vol == 0 && p.at(0, 15).vol == 127 && p.at(0, 5).vol == 42);
+        L::ramp(p, 0, L::autoLane(3), 0, 100, L::Curve::Exp);
+        CHECK(p.at(0, 15).au[3] == 100 && p.at(0, 8).au[3] < 50);
+        L::scale(p, 0, L::Vol, 0.5, 0);
+        CHECK(p.at(0, 15).vol == 64);
+        L::flip(p, 0, L::Vol);
+        CHECK(p.at(0, 15).vol == 63 && p.at(0, 0).vol == 127);
+        L::every(p, 0, L::autoLane(0), 4, 0, 99);
+        CHECK(p.at(0, 0).au[0] == 99 && p.at(0, 1).au[0] == -1 && p.at(0, 4).au[0] == 99);
+        L::rotate(p, 0, L::autoLane(0), 1);
+        CHECK(p.at(0, 1).au[0] == 99 && p.at(0, 0).au[0] == -1);
+        L::fxCommand(p, 0, 2, "RT");
+        CHECK(std::string(p.at(0, 7).fx3) == "RT");
+        L::clear(p, 0, L::fxLane(2));
+        CHECK(p.at(0, 7).fx3[0] == 0);
+        // notes
+        p.at(0, 0).note = 60; p.at(0, 4).note = 64; p.at(0, 8).note = 67;
+        L::invertNotes(p, 0);  // pivot 64: 60 → 68, 64 → 64, 67 → 61
+        CHECK(p.at(0, 0).note == 68 && p.at(0, 4).note == 64 && p.at(0, 8).note == 61);
+        L::reverseNotes(p, 0);
+        CHECK(p.at(0, 0).note == 61 && p.at(0, 8).note == 68);
+        L::shiftNotes(p, 0, 1);
+        CHECK(p.at(0, 1).note == 61 && p.at(0, 0).note == kNoteEmpty);
+        L::addNoteOffs(p, 0);
+        CHECK(p.at(0, 2).note == kNoteOff);
+        L::clearNoteOffs(p, 0);
+        CHECK(p.at(0, 2).note == kNoteEmpty);
+        L::doubleNotes(p, 0);
+        CHECK(p.at(0, 2).note == 61);
+        L::snap(p, 0, 0, L::scales()[0].mask);  // C major: 61 → 60, 64 stays, 68 → 67
+        CHECK(p.at(0, 1).note == 60 && p.at(0, 5).note == 64 && p.at(0, 9).note == 67);
+        CHECK(L::snapToScale(66, 0, L::scales()[0].mask) == 65);  // F# → F (ties go down)
+        L::velocity(p, 0, 80);
+        CHECK(p.at(0, 1).vol == 80 && p.at(0, 3).vol != 80);
+        L::transpose(p, 0, 12);
+        CHECK(p.at(0, 1).note == 72);
+    }
+    {
+        // FX3 / FX4: saved, read back, and played (RT on FX3 retriggers)
+        Song s = Song::blank(1, 16);
+        s.patterns[0].at(0, 0).note = 60;
+        std::snprintf(s.patterns[0].at(0, 0).fx3, 3, "RT");
+        s.patterns[0].at(0, 0).fv3 = 0;
+        std::snprintf(s.patterns[0].at(0, 2).fx4, 3, "FL");
+        s.patterns[0].at(0, 2).fv4 = 99;
+        Song b = songFromJson(songToJson(s));
+        CHECK(std::string(b.patterns[0].at(0, 0).fx3) == "RT" && b.patterns[0].at(0, 0).fv3 == 0);
+        CHECK(std::string(b.patterns[0].at(0, 2).fx4) == "FL" && b.patterns[0].at(0, 2).fv4 == 99);
+        CHECK(b.patterns[0].at(0, 0).fx("RT") == 0 && b.patterns[0].at(0, 2).fx("FL") == 99);
+        CHECK(!songToJson(Song::blank(1, 16))["patterns"][0]["tracks"][0][0].contains("fx3"));  // only when used
+    }
+    {
+        // the CONTROLLER matrix: the MAX49 layout, saved with the song, found by message
+        Song s = Song::blank(2, 16);
+        CHECK(s.controller.controls.size() == 32 && s.controller.controls[0].name == "FADER 1" && s.controller.controls[24].name == "PAD 1");
+        CHECK(s.controller.controls[16].mode == CtlControl::Toggle && s.controller.controls[24].mode == CtlControl::Velocity);
+        auto& f1 = s.controller.controls[0];
+        f1.msg = CtlControl::CC; f1.number = 20; f1.channel = 1;
+        f1.targets.push_back({0, "cutoff", 0.f, 1.f});
+        f1.targets.push_back({1, "ext:2", 0.25f, 0.75f});
+        auto& pad = s.controller.controls[24];
+        pad.msg = CtlControl::Note; pad.number = 36; pad.channel = 0;
+        CHECK(s.controller.find(0xB0, 20) == 0 && s.controller.find(0xB1, 20) == -1 && s.controller.find(0x99, 36) == 24 && s.controller.find(0xB0, 21) == -1);
+        Song b = songFromJson(songToJson(s));
+        CHECK(b.controller.controls.size() == 32 && b.controller.controls[0].targets.size() == 2);
+        CHECK(b.controller.controls[0].targets[1].track == 1 && b.controller.controls[0].targets[1].param == "ext:2" &&
+              std::abs(b.controller.controls[0].targets[1].lo - 0.25f) < 1e-6);
+        CHECK(b.controller.find(0xB0, 20) == 0 && b.controller.find(0x90, 36) == 24);
+    }
+    {
+        // a plug-in's real parameters: the bridge service sends them; picking one gives it a CC and a lane
+        Song s = Song::externalLayout(1, 16);
+        auto r = applyBridgeCommand(s, nlohmann::ordered_json::parse(R"({"cmd":"layout","layout":"single","tracks":1})"));
+        CHECK(r.ok && s.single());
+        r = applyBridgeCommand(s, nlohmann::ordered_json::parse(R"J({"cmd":"fxCatalog","tracks":[{"track":1,"fx":[
+            {"name":"VST3i: Serum 2 (Xfer)","guid":"{AAA}","where":"BASS","params":[[0,"Master Vol"],[5,"Filter Cutoff"],[6,"Filter Res"]]},
+            {"name":"VST3: ValhallaRoom","guid":"{BBB}","where":"BASS","params":[[0,"Mix"],[1,"Decay"]]}]}]})J"));
+        CHECK(r.ok && s.tracks[0].ext.reach.size() == 2 && s.tracks[0].ext.reach[0].params.size() == 3);
+        auto& ext = s.tracks[0].ext;
+        const int a = ext.paramFor(ext.reach[0], 5, "Filter Cutoff");
+        const int b2 = ext.paramFor(ext.reach[1], 1, "Decay");
+        CHECK(a >= 0 && b2 == a + 1 && ext.params[size_t(a)].fxGuid == "{AAA}" && ext.params[size_t(b2)].fxGuid == "{BBB}");
+        CHECK(ext.params[size_t(a)].number != ext.params[size_t(b2)].number && ext.paramFor(ext.reach[0], 5, "x") == a);
+        CHECK(s.addAutoLane(0, extParamId(b2)) == 0 && s.laneLabel(0, 0) == "Decay");
+        // the catalogue and the picked parameters survive a save; the state file says what's linked to what
+        Song c = songFromJson(songToJson(s));
+        CHECK(c.single() && c.tracks[0].ext.reach.size() == 2 && c.tracks[0].ext.reach[1].params[1].second == "Decay");
+        CHECK(c.tracks[0].ext.params[size_t(b2)].fxGuid == "{BBB}" && c.tracks[0].ext.params[size_t(b2)].fxParam == 1);
+        BridgeInfo info;
+        info.wantCatalog = true;
+        auto st = bridgeState(c, info);
+        CHECK(st["layout"] == "single" && st["wantCatalog"] == true && st["tracks"][0]["external"]["params"][size_t(b2)]["fxGuid"] == "{BBB}");
+        // a new layout keeps the controller matrix (it belongs to the rig)
+        c.controller.controls[0].number = 7;
+        applyBridgeCommand(c, nlohmann::ordered_json::parse(R"({"cmd":"layout","layout":"multi","tracks":4})"));
+        CHECK(c.trackCount() == 4 && !c.single() && c.controller.controls[0].number == 7);
     }
 
     std::printf("%d checks, %d failed\n", checks, failures);

@@ -34,6 +34,13 @@ return function()
         f("Multi-track...", "Route to new tracks (multi-track)"),
         f("Route to selected", "Route to selected tracks"),
         f("Link parameters", "Link next plug-in parameters"),
+        { l = "Read plug-in params", d = "Send every plug-in's parameter list to the tracker's lane menus now", fn = function()
+          with_lib(K, function(MT)
+            local d = MT.service_tick(true)
+            K.say(d and string.format("Parameter lists sent to %d tracker(s), %d new links.", d.catalogs, d.links) or "No MAX Tracker in the project.")
+          end)
+        end },
+        f("Bridge service", "Bridge service"),
       } },
       { name = "Print", items = {
         f("Arm tracker track", "Print MIDI (arm tracker track)"),
@@ -63,6 +70,8 @@ return function()
   pg.status = function(K)
     local MT = K.lib(pg)
     if not MT then return { "MAX TRACKER PACK MISSING", leds = {} } end
+    -- while the hub is open it is the bridge service: plug-in parameter lists and their links (throttled inside)
+    pcall(MT.service_tick)
     local tr, fx = MT.current()
     if not tr then return { "NO MAX TRACKER ON THE SELECTED TRACK", leds = { { "BRIDGE", false } } } end
     local id = MT.bridge_id(tr, fx)
